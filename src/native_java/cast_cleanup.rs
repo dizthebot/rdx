@@ -106,7 +106,7 @@ fn cast<'a>(
     start: usize,
     types: &HashMap<String, String>,
 ) -> Option<Cast<'a>> {
-    if source.as_bytes().get(start..start + 2)? != b"((" || !parsed.code[start] {
+    if source.as_bytes().get(start..)?.get(..2)? != b"((" || !parsed.code[start] {
         return None;
     }
     let type_end = *parsed.pair.get(start + 1)?;
@@ -122,6 +122,16 @@ fn cast<'a>(
     let atom_end = atom_start + atom.len();
     let input = if let Some(ty) = types.get(atom) {
         ty.clone()
+    } else if atom.starts_with("((") && parsed.pair[atom_start] == atom_end - 1 {
+        // An inlined check-cast can be the operand of an outer upcast.
+        // Leave the inner expression and its runtime check exactly in place.
+        let inner_end = parsed.pair[atom_start + 1];
+        if inner_end >= atom_end - 1
+            || !types.contains_key(source[inner_end + 1..atom_end - 1].trim())
+        {
+            return None;
+        }
+        descriptor(source[atom_start + 2..inner_end].trim())?
     } else if atom == "null" {
         "null".into()
     } else if atom.starts_with('"')
@@ -162,6 +172,9 @@ fn assignment(
     class: &DexClass,
     method: &DexMethod,
 ) -> bool {
+    if !source[c.end..].trim_start().starts_with(';') {
+        return false;
+    }
     let line_start = source[..c.start].rfind('\n').map_or(0, |p| p + 1);
     let line_end = source[c.end..]
         .find('\n')
@@ -266,17 +279,18 @@ fn ranges(source: &str, parsed: &Syntax, open: usize) -> Option<Vec<(usize, usiz
     )
 }
 
-// Exact receiver type prevents a subclass-only overload from becoming visible.
-fn receiver(
-    source: &str,
+// Keep the cast and the type under it distinct. Even when the receiver
+// must stay cast, the arguments may be safely simplified at its original type.
+fn receiver<'a>(
+    source: &'a str,
     parsed: &Syntax,
     at: usize,
     call: &Call,
     types: &HashMap<String, String>,
-) -> Option<bool> {
+) -> Option<(bool, Option<Cast<'a>>)> {
     let before = &source[..at];
     if call.name == "<init>" {
-        return before.ends_with("new ").then_some(false);
+        return before.ends_with("new ").then_some((false, None));
     }
     let end = at.checked_sub(1)?;
     if source.as_bytes()[end] != b'.' {
@@ -292,13 +306,13 @@ fn receiver(
     if start == end && end > 0 && source.as_bytes()[end - 1] == b')' {
         start = parsed.pair[end - 1];
         let c = cast(source, parsed, start, types)?;
-        return (c.end == end && c.target == call.owner).then_some(false);
+        return (c.end == end && c.target == call.owner).then_some((false, Some(c)));
     }
     let text = &source[start..end];
     if types.get(text).is_some_and(|ty| ty == &call.owner) {
-        Some(false)
+        Some((false, None))
     } else if descriptor(text).as_deref() == Some(&call.owner) {
-        Some(true)
+        Some((true, None))
     } else {
         None
     }
@@ -328,6 +342,9 @@ pub(super) fn simplify(
     let mut char_bytes: Vec<_> = code.source.char_indices().map(|(b, _)| b).collect();
     char_bytes.push(code.source.len());
     if let Some(h) = class.symbols.hierarchy.get() {
+        // Repeated invokes in a generated method share the same family proof.
+        // Never reuse a decision for a different static receiver type.
+        let mut families = HashMap::new();
         for link in &code.links {
             let Some(call) = signature(&link.label) else {
                 continue;
@@ -342,28 +359,52 @@ pub(super) fn simplify(
             let Some(args) = ranges(&code.source, &parsed, end) else {
                 continue;
             };
-            work = work.saturating_add(code.source.len() + 1024);
+            work = work.saturating_add(parsed.pair[end] - end + 1024);
             if work > MAX_WORK {
                 return code;
             }
             if args.len() != call.args.len() {
                 continue;
             }
-            let Some(is_static) = receiver(&code.source, &parsed, begin, &call, &types) else {
+            let Some((is_static, receiver_cast)) =
+                receiver(&code.source, &parsed, begin, &call, &types)
+            else {
                 continue;
             };
-            if !h.cast_cleanup_call(&call.owner, &call.name, &call.args, &call.ret, is_static) {
-                continue;
-            }
-            for ((start, end), expected) in args.into_iter().zip(call.args) {
+            let receiver_upcast = receiver_cast
+                .filter(|c| c.input != "null" && c.input != c.target && upcast(class, c));
+            let mut candidates = Vec::new();
+            for ((start, end), expected) in args.into_iter().zip(&call.args) {
                 if let Some(c) = cast(&code.source, &parsed, start, &types)
                     && c.end == end
-                    && c.target == expected
+                    && c.target == *expected
+                    && c.input != c.target
                     && upcast(class, &c)
                 {
-                    approved.insert(start);
+                    candidates.push(start);
                 }
             }
+            if receiver_upcast.is_none() && candidates.is_empty() {
+                continue;
+            }
+            let mut unique = |owner: &str| {
+                *families
+                    .entry((link.label.as_str(), owner.to_owned(), is_static))
+                    .or_insert_with(|| {
+                        h.cast_cleanup_call(owner, &call.name, &call.args, &call.ret, is_static)
+                    })
+            };
+            if !unique(&call.owner) {
+                continue;
+            }
+            // Verify selection again with the narrower receiver, including
+            // subclass and interface overloads that were hidden by the cast.
+            if let Some(c) = receiver_upcast
+                && unique(&c.input)
+            {
+                approved.insert(c.start);
+            }
+            approved.extend(candidates);
         }
     }
     let mut edits = Vec::new();
@@ -375,7 +416,10 @@ pub(super) fn simplify(
         .enumerate()
         .filter_map(|(i, pair)| (pair == b"((").then_some(i))
     {
-        work = work.saturating_add(code.source.len());
+        if !parsed.code[start] {
+            continue;
+        }
+        work = work.saturating_add(parsed.pair[start].saturating_sub(start));
         if work > MAX_WORK {
             return code;
         }
@@ -495,6 +539,119 @@ mod tests {
         simplify(code, &caller, &method("Lsample/Caller;", "test", &[]))
     }
     const CALL: &str = "    public Object test() {\n        sample.Target v0 = null;\n        v0.m(((java.lang.Object) \"1\"), \"$setOnce\", \"BETA\");\n        return null;\n    }\n";
+
+    #[test]
+    fn sdk_receiver_and_argument_are_independent_and_keep_the_original_method_link() {
+        let label =
+            "android.webkit.WebView.addJavascriptInterface(Ljava/lang/Object;Ljava/lang/String;)V";
+        for overload in [false, true] {
+            let caller = class("Lsample/Caller;");
+            let mut web = class("Lsample/SecureWebView;");
+            web.superclass = Some("Landroid/webkit/WebView;".into());
+            if overload {
+                let mut other = method(
+                    &web.descriptor,
+                    "addJavascriptInterface",
+                    &["Lsample/Bridge;", "Ljava/lang/String;"],
+                );
+                other.return_type = "V".into();
+                web.methods.push(other);
+            }
+            let h = TypeHierarchy::from_classes([&caller, &web]).unwrap();
+            caller.symbols.hierarchy.set(Arc::new(h)).unwrap();
+            let method = method(
+                &caller.descriptor,
+                "test",
+                &[
+                    "Landroid/view/View;",
+                    "Lsample/Bridge;",
+                    "Ljava/lang/String;",
+                ],
+            );
+            let source = concat!(
+                "    public void test(android.view.View p0, sample.Bridge p1, java.lang.String p2) {\n",
+                "        // λ ((java.lang.Object) p1)\n",
+                "        sample.SecureWebView v0 = ((sample.SecureWebView) p0);\n",
+                "        ((android.webkit.WebView) v0).addJavascriptInterface(((java.lang.Object) p1), p2);\n",
+                "        ((android.webkit.WebView) p0).addJavascriptInterface(((java.lang.Object) p1), p2);\n",
+                "    }\n",
+            );
+            let mut links = Vec::new();
+            for (token, target) in [
+                ("addJavascriptInterface", label),
+                ("android.webkit.WebView", "android.webkit.WebView"),
+            ] {
+                for (byte, _) in source.match_indices(token) {
+                    let start = source[..byte].chars().count();
+                    links.push(CodeLink {
+                        start,
+                        end: start + token.len(),
+                        label: target.into(),
+                    });
+                }
+            }
+            let out = simplify(
+                DecompiledCode {
+                    source: source.into(),
+                    source_hash: source_identity(source),
+                    links,
+                    definitions: vec![],
+                },
+                &caller,
+                &method,
+            );
+            assert!(
+                out.source
+                    .contains("sample.SecureWebView v0 = ((sample.SecureWebView) p0);")
+            );
+            assert!(out.source.contains("// λ ((java.lang.Object) p1)"));
+            let expected = if overload {
+                "((android.webkit.WebView) v0)"
+            } else {
+                "v0"
+            };
+            assert!(
+                out.source.contains(&format!(
+                    "        {expected}.addJavascriptInterface(p1, p2);"
+                )),
+                "{}",
+                out.source
+            );
+            assert!(
+                out.source
+                    .contains("((android.webkit.WebView) p0).addJavascriptInterface(p1, p2);")
+            );
+            assert_eq!(out.links.len(), 3 + usize::from(overload));
+            assert_eq!(out.source_hash, source_identity(&out.source));
+            for link in out.links {
+                let text = out
+                    .source
+                    .chars()
+                    .skip(link.start)
+                    .take(link.end - link.start)
+                    .collect::<String>();
+                assert_eq!(
+                    text,
+                    if link.label == label {
+                        "addJavascriptInterface"
+                    } else {
+                        "android.webkit.WebView"
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_calls_in_long_methods_keep_links_and_drop_redundant_casts() {
+        let source = CALL.replace(
+            "        v0.m(((java.lang.Object) \"1\"), \"$setOnce\", \"BETA\");",
+            &"        v0.m(((java.lang.Object) \"1\"), \"$setOnce\", \"BETA\");\n".repeat(220),
+        );
+        let out = run(&source, target(), &[]);
+        assert_eq!(out.source.matches("v0.m(\"1\",").count(), 220);
+        assert_eq!(out.links.len(), 220);
+    }
 
     #[test]
     fn removes_life360_shaped_argument_with_loaded_interfaces() {

@@ -35,15 +35,28 @@ type in the chain. A dollar sign alone supplies no nesting evidence.
 
 `android-35-source-declarations.json` records complete, directly declared SDK
 method headers, including methods with no checked throws declaration. It supplies
-proof-only source authority for bounded same-object catchall rethrow recovery.
+declaration evidence for catchall rethrow recovery and reference cast cleanup.
 Lookup requires an exact owner, name, parameters, return type, and staticness;
 ambiguous Java signatures, inaccessible or nested SDK owners, and APK-shadowed
 owners remain unresolved. The existing sparse exception facts keep their original
 meaning. These headers constrain emitted Java declarations; they do not suppress
 operational exception effects or establish runtime callback reachability.
 
-Regenerate the complete declaration metadata with:
+`android-35-cast-exclusions.txt` identifies declarations with a class or
+method `Signature` attribute. The first line holds the declaration file's
+SHA-256 and the count of excluded methods. Each following line is an
+inclusive range of zero-based indexes into the sorted method keys. The
+renderer checks the file hash before using the ranges. Generic calls,
+overloaded families, varargs and incomplete hierarchies keep their casts.
 
-```
-python3 /Users/ch0pin/Desktop/Git-Projects/rdx/scripts/generate_platform_source_declarations.py /Users/ch0pin/Library/Android/sdk/platforms/android-35/android.jar /Users/ch0pin/Desktop/Git-Projects/rdx/data/android-35-source-declarations.json
+Set `ANDROID_HOME` to your SDK directory and run this from the checkout
+to regenerate both files from the pinned API 35 SDK.
+
+```sh
+RDX_ROOT="$(git rev-parse --show-toplevel)"
+python3 "$RDX_ROOT/scripts/generate_platform_source_declarations.py" \
+  "$ANDROID_HOME/platforms/android-35/android.jar" \
+  "$RDX_ROOT/data/android-35-source-declarations.json" \
+  --expected-sha256 4566663c3876e022b4fa4ced8c8697c4ab1688267f090114fd92d027b32e619b \
+  --cast-exclusions "$RDX_ROOT/data/android-35-cast-exclusions.txt"
 ```

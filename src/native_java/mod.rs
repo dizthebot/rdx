@@ -246,9 +246,10 @@ pub fn render_method(name: &str, class: &DexClass, method: &DexMethod) -> Result
 /// Preserve fully qualified standalone source while using proven SDK member spelling.
 pub(crate) fn present_method_source_types(
     class: &DexClass,
+    method: &DexMethod,
     code: DecompiledCode,
 ) -> DecompiledCode {
-    readable::canonical_platform_members(class, code)
+    readable::canonical_platform_members(class, cast_cleanup::simplify(code, class, method))
 }
 
 pub(super) fn render_method_without_same_object_retry(

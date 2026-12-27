@@ -43,6 +43,7 @@ const COMPRESSED_HEADER: usize = 8;
 const SNAPSHOT_META_MAGIC: &[u8; 4] = b"RDXM";
 const SNAPSHOT_FORMAT_VERSION_JSON: u32 = 1;
 const SNAPSHOT_FORMAT_VERSION_BIN: u32 = 2;
+const CURRENT_CAST_CLEANUP: u8 = 1 << 5;
 const PREVIOUS_DISPLAY_NAMES: u8 = 1 << 6;
 const CURRENT_DISPLAY_NAMES: u8 = 1 << 7;
 const LEGACY_BOOLEAN_NAME: &str = "boolean _rdx_";
@@ -510,6 +511,8 @@ struct Filter {
     // Older saved projects indexed only displayed text and definitions.
     #[serde(default)]
     display_names: bool,
+    #[serde(default)]
+    current_casts: bool,
 }
 fn ascii_fold_exception(text: &str) -> bool {
     if text.is_ascii() {
@@ -525,6 +528,21 @@ fn ascii_fold_exception(text: &str) -> bool {
     })
 }
 impl Filter {
+    // The Java emitter prints reference casts as "((Type) value)" with an
+    // ASCII identifier after the two parentheses. A negative trigram check
+    // lets unaffected legacy entries keep their warm filters and offsets.
+    fn may_have_cast(&self) -> bool {
+        if self.bits.is_empty() {
+            return true;
+        }
+        let bit_count = self.bits.len() * 64;
+        (b'a'..=b'z').chain(*b"_$").any(|first| {
+            hashes(&[b'(', b'(', first], bit_count)
+                .into_iter()
+                .all(|h| self.bits[h / 64] & (1 << (h % 64)) != 0)
+        })
+    }
+
     fn document(
         source: &str,
         definitions: &[CodeDefinition],
@@ -562,6 +580,7 @@ impl Filter {
                         bits: Vec::new(),
                         ascii_fold_exception: exception,
                         display_names: true,
+                        current_casts: true,
                     };
                 }
             }
@@ -571,6 +590,7 @@ impl Filter {
             bits: vec![0; bit_count.div_ceil(64)],
             ascii_fold_exception: exception,
             display_names: true,
+            current_casts: true,
         };
         let bit_count = value.bits.len() * 64;
         for packed in unique {
@@ -782,6 +802,7 @@ fn decode_binary_snapshot_meta(data: &[u8]) -> Result<SnapshotMeta> {
             bits,
             ascii_fold_exception,
             display_names: flags & CURRENT_DISPLAY_NAMES != 0,
+            current_casts: flags & CURRENT_CAST_CLEANUP != 0,
         };
         // Previous snapshots differ only for boolean locals named after an
         // encoded method. Preserve unaffected filters without loading sources.
@@ -1399,6 +1420,7 @@ impl DiskIndex {
                 let flags = u8::from(entry.complete)
                     | (u8::from(entry.partial) << 1)
                     | (u8::from(entry.filter.ascii_fold_exception) << 2)
+                    | (u8::from(entry.filter.current_casts) * CURRENT_CAST_CLEANUP)
                     | if entry.filter.display_names {
                         CURRENT_DISPLAY_NAMES
                     } else {
@@ -1487,7 +1509,17 @@ impl DiskIndex {
         let mut total_bytes = 0usize;
         let mut total_metadata = 0usize;
         let mut entries = HashMap::with_capacity(meta.entries.len());
-        for item in meta.entries {
+        for mut item in meta.entries {
+            if !item.filter.current_casts && !item.filter.may_have_cast() {
+                item.filter.current_casts = true;
+            }
+            if item.bytes == 0
+                && !item.filter.current_casts
+                && matches!(item.key, SearchTarget::Class(_))
+            {
+                // No text to validate. Let the next render install its filter.
+                continue;
+            }
             let valid_payload = item.bytes == 0
                 || (item.bytes <= DOC_LIMIT
                     && item
@@ -1639,6 +1671,8 @@ impl DiskIndex {
         self.entries.get(key).is_some_and(|entry| {
             !entry.partial
                 && (!definitions || entry.complete)
+                // Removing a cast can create new trigrams crossing the edit.
+                && (entry.filter.current_casts || !matches!(key, SearchTarget::Class(_)))
                 && (entry.filter.display_names
                     || !matches!(key, SearchTarget::Class(_))
                     || (!crate::search::class_alias_query(text)
@@ -1767,7 +1801,7 @@ impl DiskIndex {
             return None;
         }
         let result = (|| {
-            let entry = self.entries.get(key)?;
+            let entry = self.entries.get_mut(key)?;
             let store = self.store.as_mut()?;
             if entry.bytes > DOC_LIMIT
                 || store.metadata().ok()?.len() < entry.offset + entry.bytes as u64
@@ -1781,6 +1815,14 @@ impl DiskIndex {
                 return None;
             }
             let (stored, source) = decode_for_use(bytes, matching)?;
+            // Validate legacy class text once on use. Only potential cast
+            // sites need fresh source and link positions. Never edit a save.
+            if !entry.filter.current_casts && matches!(key, SearchTarget::Class(_)) {
+                if source.contains("((") {
+                    return None;
+                }
+                entry.filter.current_casts = true;
+            }
             // An old display patch and its offsets refer to the old Java.
             // Re-render this entry on demand, leaving other classes intact.
             if !entry.filter.display_names
@@ -1870,6 +1912,34 @@ mod tests {
             Default::default(),
         ))
     }
+    #[test]
+    fn old_casts_refresh_on_demand_without_losing_other_cached_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut disk = DiskIndex::default();
+        let stale = SearchTarget::Class("Old".into());
+        let unaffected = SearchTarget::Class("Plain".into());
+        let current = SearchTarget::Class("Current".into());
+        for key in [&stale, &unaffected, &current] {
+            let mut item = value(key);
+            if key != &unaffected {
+                Arc::get_mut(&mut item.as_mut().unwrap().0).unwrap().source =
+                    "web.setTag(((Object) p0));".into();
+            }
+            disk.insert(key.clone(), &item);
+            disk.entries.get_mut(key).unwrap().filter.current_casts = key == &current;
+        }
+        disk.save_snapshot(dir.path()).unwrap();
+        let mut loaded = DiskIndex::default();
+        loaded.load_snapshot(dir.path()).unwrap();
+        assert!(!loaded.rejects(&stale, "web.setTag(p0)", true, false, false));
+        assert!(loaded.load_inner(&stale, true).is_none());
+        assert!(!loaded.contains(&stale));
+        assert!(loaded.load(&unaffected).is_some());
+        assert!(loaded.entries[&unaffected].filter.current_casts);
+        assert!(loaded.load(&current).is_some());
+        assert!(disk.contains(&stale));
+    }
+
     #[test]
     fn old_boolean_local_cache_is_refreshed_without_losing_other_classes() {
         let dir = tempfile::tempdir().unwrap();

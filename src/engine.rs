@@ -1112,7 +1112,7 @@ impl NativeEngine {
         } else {
             match crate::native_java::render_method(owner, class, method) {
                 Ok(code) => (
-                    crate::native_java::present_method_source_types(class, code),
+                    crate::native_java::present_method_source_types(class, method, code),
                     None,
                 ),
                 Err(error) => (

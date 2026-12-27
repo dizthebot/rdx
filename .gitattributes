@@ -6,5 +6,9 @@ tools/radguard-helper/vendor/** -text -whitespace
 tools/radguard-helper/Cargo.lock -text
 third_party/radguard/** -text
 
+# The cast exclusion index verifies the exact declaration-table bytes.
+data/android-35-source-declarations.json text eol=lf
+data/android-35-cast-exclusions.txt text eol=lf
+
 # Unified patch context and vendored upstream whitespace are retained verbatim.
 third_party/radguard/method-api.patch -whitespace

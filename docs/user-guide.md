@@ -6,6 +6,12 @@ A native Rust desktop application for APK, XAPK, APKS, and DEX inspection.
 
 RDX is alpha software. Unsupported methods remain explicitly labelled DEX disassembly. See [native engine scope](native-engine.md) for reconstruction details.
 
+When RDX can verify the same Java method will be selected, native Java
+views omit redundant reference casts on the receiver and arguments.
+RDX checks the APK declarations and bundled Android API 35 metadata.
+Runtime type checks and casts needed for overload selection stay visible.
+The original DEX and call-site identities are preserved.
+
 While a project opens, a persistent indexing banner shows its filename, current loading stage, and elapsed time. Archive files can be browsed as soon as they are available; class navigation, code search, and analysis wait for the project index. The banner remains visible while navigating or auto-hiding the toolbar and clears when loading completes or fails. Stages are reported directly; no estimated percentage is displayed.
 
 ### Memory

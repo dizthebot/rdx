@@ -80,7 +80,7 @@ def validate_method_descriptor(descriptor):
         raise ValueError("invalid method declaration")
 
 
-def parse_class(data):
+def parse_class(data, generic_methods=None):
     if len(data) > MAX_CLASS_BYTES:
         raise ValueError("classfile exceeds size limit")
     reader = Reader(data)
@@ -174,6 +174,8 @@ def parse_class(data):
             raise ValueError("invalid method declaration")
         validate_method_descriptor(descriptor)
         attrs = attributes()
+        if generic_methods is not None and "Signature" in attrs:
+            generic_methods.add(owner + "->" + name + descriptor)
         thrown = []
         if "Exceptions" in attrs:
             raw = attrs["Exceptions"]
@@ -204,13 +206,15 @@ def parse_class(data):
             "exceptions": thrown,
         }
 
-    attributes()
+    class_attrs = attributes()
+    if generic_methods is not None and "Signature" in class_attrs:
+        generic_methods.update(methods)
     if reader.at != len(data):
         raise ValueError("trailing classfile bytes")
     return owner, owner_flags, methods, ambiguous_source_signatures
 
 
-def generate(jar_path, output_path, expected_sha256=None):
+def generate(jar_path, output_path, expected_sha256=None, cast_exclusions=None):
     digest = hashlib.sha256()
     with open(jar_path, "rb") as jar_file:
         for chunk in iter(lambda: jar_file.read(1024 * 1024), b""):
@@ -221,6 +225,7 @@ def generate(jar_path, output_path, expected_sha256=None):
 
     classes = {}
     methods = {}
+    generic_methods = set() if cast_exclusions else None
     ambiguous_source_signatures = set()
     total_bytes = 0
     with zipfile.ZipFile(jar_path) as archive:
@@ -236,7 +241,7 @@ def generate(jar_path, output_path, expected_sha256=None):
             data = archive.read(entry)
             if len(data) != entry.file_size:
                 raise ValueError("short class entry read")
-            owner, owner_flags, declared, ambiguous = parse_class(data)
+            owner, owner_flags, declared, ambiguous = parse_class(data, generic_methods)
             if owner in classes:
                 raise ValueError("duplicate class declaration: " + owner)
             classes[owner] = owner_flags
@@ -263,6 +268,21 @@ def generate(jar_path, output_path, expected_sha256=None):
     with open(output_path, "w", encoding="utf-8", newline="\n") as output:
         json.dump(result, output, indent=2, sort_keys=True)
         output.write("\n")
+    if cast_exclusions:
+        # Sorted ordinals avoid copying thousands of declaration strings.
+        skipped = [i for i, key in enumerate(sorted(methods)) if key in generic_methods]
+        with open(output_path, "rb") as source:
+            source_hash = hashlib.sha256(source.read()).hexdigest()
+        with open(cast_exclusions, "w", encoding="utf-8", newline="\n") as output:
+            output.write(f"{source_hash} {len(skipped)}\n")
+            # Inclusive ranges keep the list small and human-readable.
+            i = 0
+            while i < len(skipped):
+                first = skipped[i]
+                while i + 1 < len(skipped) and skipped[i + 1] == skipped[i] + 1:
+                    i += 1
+                output.write(f"{first} {skipped[i]}\n")
+                i += 1
     return len(classes), len(methods), jar_sha256
 
 
@@ -271,9 +291,10 @@ def main():
     parser.add_argument("android_jar")
     parser.add_argument("output")
     parser.add_argument("--expected-sha256")
+    parser.add_argument("--cast-exclusions", help="Write generic class and method exclusions for cast cleanup")
     args = parser.parse_args()
     classes, methods, digest = generate(
-        args.android_jar, args.output, args.expected_sha256
+        args.android_jar, args.output, args.expected_sha256, args.cast_exclusions
     )
     print(f"{classes} classes; {methods} method declarations; sha256={digest}")
 

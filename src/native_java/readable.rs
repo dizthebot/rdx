@@ -742,7 +742,7 @@ mod nested_member_tests {
         }];
         let raw = super::super::render_method("sample.Hello", &class, &class.methods[0]).unwrap();
         assert!(raw.source.contains("java.util.Map$Entry"));
-        let code = super::super::present_method_source_types(&class, raw);
+        let code = super::super::present_method_source_types(&class, &class.methods[0], raw);
         assert!(code.source.contains("java.util.Map.Entry"));
         assert!(!code.source.contains("java.util.Map$Entry"));
         assert!(!code.source.contains("import "));

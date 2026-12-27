@@ -895,6 +895,8 @@ pub struct TypeHierarchy {
     writable_fields: Arc<WritableFieldIndex>,
     sneaky_readable_fields: Arc<SneakyReadableFieldIndex>,
     loaded_call_families: Arc<HashMap<Arc<str>, LoadedCallOwner>>,
+    // Weak to avoid a classes -> symbols -> hierarchy -> classes cycle.
+    cast_classes: std::sync::Weak<BTreeMap<String, DexClass>>,
     /// Exact loaded declarations named by an `invoke-super` anywhere in the
     /// project, keyed `owner->name(params)ret`. `Some(flags)` marks a unique,
     /// legally printable declaration of a non-interface owner. The index is
@@ -3493,6 +3495,14 @@ impl TypeHierarchy {
         Relation::Unknown
     }
 
+    pub(crate) fn from_project(classes: &Arc<BTreeMap<String, DexClass>>) -> Result<Self> {
+        let mut hierarchy = Self::from_classes(classes.values())?;
+        if hierarchy.loaded_call_families.is_empty() {
+            hierarchy.cast_classes = Arc::downgrade(classes);
+        }
+        Ok(hierarchy)
+    }
+
     pub fn from_classes<'a>(classes: impl IntoIterator<Item = &'a DexClass>) -> Result<Self> {
         let classes: Vec<_> = classes.into_iter().take(MAX_CLASSES + 1).collect();
         ensure!(
@@ -4148,6 +4158,7 @@ impl TypeHierarchy {
             writable_fields: Arc::new(writable_fields),
             sneaky_readable_fields: Arc::new(sneaky_readable_fields),
             loaded_call_families: Arc::new(loaded_call_families),
+            cast_classes: Default::default(),
             super_declarations: Arc::new(super_declarations),
             static_sneaky_source_headers: Arc::new(HashSet::new()),
             enum_array_retainers: Arc::new(enum_array_retainer::collect(&classes)),

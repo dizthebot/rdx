@@ -447,8 +447,9 @@ impl NativeDexEngine {
             _ => bail!("Choose an APK, APKS, XAPK, or DEX file"),
         }
         ensure!(!classes.is_empty(), "No classes in DEX input");
-        let hierarchy = std::sync::Arc::new(crate::native_hierarchy::TypeHierarchy::from_classes(
-            classes.values(),
+        let classes = Arc::new(classes);
+        let hierarchy = Arc::new(crate::native_hierarchy::TypeHierarchy::from_project(
+            &classes,
         )?);
         for class in classes.values() {
             // Symbols are shared per DEX. All DEX files use the same immutable
@@ -463,7 +464,7 @@ impl NativeDexEngine {
             resources,
         };
         self.nested_children = Arc::new(crate::native_java::anonymous::index(&classes));
-        self.classes = Arc::new(classes);
+        self.classes = classes;
         self.hierarchy_index();
         self.opened = true;
         Ok(project)
