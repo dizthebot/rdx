@@ -88,62 +88,98 @@ impl CoverageStatus {
 ///
 /// `complete_negative_valid` is true only when the full requested scope was
 /// examined from the beginning with no remaining continuation, prior matches,
-/// budget cap, unsupported target, cancellation, or failure.
+/// budget cap, unsupported target, unresolved proofs, cancellation, or failure.
 pub fn summary_json(
     status: CoverageStatus,
     has_more: bool,
     reason: Option<&str>,
     empty: bool,
 ) -> Value {
-    summary_json_scoped(status, has_more, reason, empty, None, None, false)
+    Classification {
+        analysis_status: status,
+        has_more,
+        partial_slice: false,
+        reason: reason.map(str::to_owned),
+        empty,
+        cumulative_scan_complete: None,
+        has_prior_or_cumulative_matches: false,
+    }
+    .into_json()
 }
 
-fn summary_json_scoped(
-    status: CoverageStatus,
+struct Classification {
+    /// Coverage of the underlying analysis itself, independent of pure
+    /// pagination slicing (`has_more` / `partial_slice`).
+    /// `CoverageStatus::Complete` means THIS page's processing finished with
+    /// zero errors, unresolved proofs, skipped analysis, budget exhaustion,
+    /// truncation, or unsupported targets.
+    analysis_status: CoverageStatus,
     has_more: bool,
-    reason: Option<&str>,
+    partial_slice: bool,
+    reason: Option<String>,
     empty: bool,
-    page_complete: Option<bool>,
     cumulative_scan_complete: Option<bool>,
     has_prior_or_cumulative_matches: bool,
-) -> Value {
-    let effective = if status.is_complete() && has_more {
-        CoverageStatus::Partial
-    } else {
-        status
-    };
-    let complete = effective.is_complete() && !has_more;
-    let complete_negative_valid = complete && empty && !has_prior_or_cumulative_matches;
-    let mut obj = json!({
-        "status": effective.as_str(),
-        "complete": complete,
-        "complete_negative_valid": complete_negative_valid,
-    });
-    if let Some(page_ok) = page_complete
-        && !complete
-    {
-        obj["page_complete"] = json!(page_ok);
-    }
-    if let Some(cum_ok) = cumulative_scan_complete {
-        obj["cumulative_scan_complete"] = json!(cum_ok);
-    }
-    if !complete {
-        let base = reason.unwrap_or(match effective {
-            CoverageStatus::Complete => "partial coverage or remaining pages",
-            CoverageStatus::Partial => "more pages remain or part of the scope was not covered",
-            CoverageStatus::BudgetLimited => "analysis stopped at a configured budget limit",
-            CoverageStatus::Unsupported => "target or operation is unsupported in loaded DEX",
-            CoverageStatus::Cancelled => "operation was cancelled before completion",
-            CoverageStatus::Failed => "operation failed before completion",
-        });
-        let text = if empty && !base.contains("absence") && !base.contains("zero") {
-            format!("{base}; zero results do not establish absence")
+}
+
+impl Classification {
+    fn into_json(self) -> Value {
+        let paged = self.has_more || self.partial_slice;
+        let effective = if self.analysis_status.is_complete() && paged {
+            CoverageStatus::Partial
         } else {
-            base.to_owned()
+            self.analysis_status
         };
-        obj["reason"] = json!(text);
+        let complete = self.analysis_status.is_complete() && !paged;
+        let complete_negative_valid =
+            complete && self.empty && !self.has_prior_or_cumulative_matches;
+        let mut obj = json!({
+            "status": effective.as_str(),
+            "complete": complete,
+            "complete_negative_valid": complete_negative_valid,
+        });
+        // Emit `page_complete` on paged/sliced or budget-limited responses.
+        // Invariant: `page_complete` is `true` ONLY when `analysis_status` is
+        // `Complete` (i.e. this page had zero gaps, errors, unresolved proofs,
+        // skipped analysis, budget exhaustion, or unsupported targets).
+        if !complete && (paged || matches!(effective, CoverageStatus::BudgetLimited)) {
+            obj["page_complete"] = json!(self.analysis_status.is_complete());
+        }
+        if let Some(cum_ok) = self.cumulative_scan_complete {
+            obj["cumulative_scan_complete"] = json!(cum_ok);
+        }
+        if !complete {
+            let base = self.reason.as_deref().unwrap_or(match effective {
+                CoverageStatus::Complete => "partial coverage or remaining pages",
+                CoverageStatus::Partial if self.analysis_status.is_complete() && self.has_more => {
+                    "more result pages remain"
+                }
+                CoverageStatus::Partial if self.analysis_status.is_complete() => {
+                    "page started after the beginning (offset/cursor); prior items are omitted"
+                }
+                CoverageStatus::Partial => {
+                    "part of the scope was not covered or unresolved evidence remains"
+                }
+                CoverageStatus::BudgetLimited => "analysis stopped at a configured budget limit",
+                CoverageStatus::Unsupported => "target or operation is unsupported in loaded DEX",
+                CoverageStatus::Cancelled => "operation was cancelled before completion",
+                CoverageStatus::Failed => "operation failed before completion",
+            });
+            let text = if self.empty && !base.contains("absence") && !base.contains("zero") {
+                format!("{base}; zero results do not establish absence")
+            } else {
+                base.to_owned()
+            };
+            obj["reason"] = json!(text);
+        }
+        obj
     }
-    obj
+}
+
+fn has_nonempty_array(data: &Value, key: &str) -> bool {
+    data.get(key)
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty())
 }
 
 fn is_empty_result(data: &Value) -> bool {
@@ -210,7 +246,11 @@ fn has_nonzero_cumulative_total(data: &Value) -> bool {
         || data["committed_items"].as_u64().unwrap_or(0) > 0
 }
 
-fn classify_call_graph_entry(data: &Value) -> (CoverageStatus, bool, Option<&'static str>) {
+/// Returns `(analysis_status, has_more, partial_slice, reason)` for a call graph
+/// entry, keeping underlying analysis gaps separate from pure pagination slicing.
+fn classify_call_graph_analysis(
+    data: &Value,
+) -> (CoverageStatus, bool, bool, Option<&'static str>) {
     let has_more = has_more_pages(data);
     let partial_slice = started_after_beginning(data);
     let direction = data["direction"].as_str().unwrap_or("");
@@ -220,11 +260,14 @@ fn classify_call_graph_entry(data: &Value) -> (CoverageStatus, bool, Option<&'st
         .unwrap_or("code");
     let outgoing_missing_body =
         matches!(direction, "callees" | "both") && !matches!(body_kind, "" | "code");
+    let has_unresolved_args = has_nonempty_array(data, "unresolved_call_sites")
+        || data["argument_filter"]["unresolved"].as_u64().unwrap_or(0) > 0;
 
     if data["root_resolution_complete"] == false {
         (
             CoverageStatus::Unsupported,
             has_more,
+            partial_slice,
             Some("root declaration is unresolved in loaded DEX"),
         )
     } else if direction == "callees" && outgoing_missing_body && body_kind != "undecodable" {
@@ -240,7 +283,12 @@ fn classify_call_graph_entry(data: &Value) -> (CoverageStatus, bool, Option<&'st
             }
             _ => "root method has no DEX code body; outgoing callees cannot be examined",
         };
-        (CoverageStatus::Unsupported, has_more, Some(reason))
+        (
+            CoverageStatus::Unsupported,
+            has_more,
+            partial_slice,
+            Some(reason),
+        )
     } else if data["response_budget_limited"] == true
         || data["truncated"] == true
         || data["semantic_edges"]["budget_skips"].as_u64().unwrap_or(0) > 0
@@ -248,6 +296,7 @@ fn classify_call_graph_entry(data: &Value) -> (CoverageStatus, bool, Option<&'st
         (
             CoverageStatus::BudgetLimited,
             has_more,
+            partial_slice,
             Some("call graph reached node, edge, semantic, or output budget"),
         )
     } else if outgoing_missing_body {
@@ -271,33 +320,37 @@ fn classify_call_graph_entry(data: &Value) -> (CoverageStatus, bool, Option<&'st
                 "incoming callers were scanned, but root method has no DEX code body; outgoing callees cannot be examined"
             }
         };
-        (CoverageStatus::Partial, has_more, Some(reason))
+        (
+            CoverageStatus::Partial,
+            has_more,
+            partial_slice,
+            Some(reason),
+        )
     } else if data["scan_complete"] == false
         || data["depth_boundary_reached"] == true
         || data["semantic_edges"]["complete"] == false
-        || has_more
     {
         (
             CoverageStatus::Partial,
             has_more,
-            Some("call graph has undecodable methods, depth boundary, or remaining pages"),
+            partial_slice,
+            Some("call graph has undecodable methods, depth boundary, or incomplete semantic scan"),
         )
-    } else if partial_slice {
+    } else if has_unresolved_args {
         (
             CoverageStatus::Partial,
-            false,
-            Some(
-                "call graph page started after offset 0; prior items are not included on this page",
-            ),
+            has_more,
+            partial_slice,
+            Some("unresolved call-site argument proofs remain on this page"),
         )
     } else {
-        (CoverageStatus::Complete, false, None)
+        (CoverageStatus::Complete, has_more, partial_slice, None)
     }
 }
 
-/// Classify a plugin analysis page (used by both MCP `run_plugin_analysis` /
-/// `get_plugin_analysis` and GUI `ResultsWindow`).
-pub fn classify_plugin_page(page: &Value) -> (CoverageStatus, bool, Option<String>) {
+/// Separate underlying plugin analysis coverage from pure pagination slicing.
+/// Returns `(analysis_status, has_more, partial_slice, reason)`.
+fn classify_plugin_page_detail(page: &Value) -> (CoverageStatus, bool, bool, Option<String>) {
     let status_str = page["status"].as_str().unwrap_or("");
     let has_more = has_more_pages(page);
     let partial_slice = started_after_beginning(page);
@@ -306,6 +359,7 @@ pub fn classify_plugin_page(page: &Value) -> (CoverageStatus, bool, Option<Strin
             return (
                 CoverageStatus::Cancelled,
                 false,
+                partial_slice,
                 Some("plugin analysis cancelled".into()),
             );
         }
@@ -314,12 +368,13 @@ pub fn classify_plugin_page(page: &Value) -> (CoverageStatus, bool, Option<Strin
                 .as_str()
                 .map(|s| s.chars().take(160).collect::<String>())
                 .unwrap_or_else(|| "plugin analysis failed".into());
-            return (CoverageStatus::Failed, false, Some(err));
+            return (CoverageStatus::Failed, false, partial_slice, Some(err));
         }
         "running" | "queued" | "pending" => {
             return (
                 CoverageStatus::Partial,
                 true,
+                partial_slice,
                 Some("plugin analysis still running".into()),
             );
         }
@@ -327,6 +382,7 @@ pub fn classify_plugin_page(page: &Value) -> (CoverageStatus, bool, Option<Strin
             return (
                 CoverageStatus::Unsupported,
                 false,
+                partial_slice,
                 Some("unsupported plugin target or operation".into()),
             );
         }
@@ -334,6 +390,7 @@ pub fn classify_plugin_page(page: &Value) -> (CoverageStatus, bool, Option<Strin
             return (
                 CoverageStatus::BudgetLimited,
                 has_more,
+                partial_slice,
                 Some("plugin analysis reached a configured budget limit".into()),
             );
         }
@@ -346,11 +403,12 @@ pub fn classify_plugin_page(page: &Value) -> (CoverageStatus, bool, Option<Strin
                     .chars()
                     .take(160)
                     .collect::<String>();
-                return (CoverageStatus::Failed, false, Some(err));
+                return (CoverageStatus::Failed, false, partial_slice, Some(err));
             }
             return (
                 CoverageStatus::Partial,
                 true,
+                partial_slice,
                 Some("plugin analysis status is not complete".into()),
             );
         }
@@ -359,6 +417,7 @@ pub fn classify_plugin_page(page: &Value) -> (CoverageStatus, bool, Option<Strin
         return (
             CoverageStatus::Failed,
             false,
+            partial_slice,
             Some(err.chars().take(160).collect()),
         );
     }
@@ -367,6 +426,7 @@ pub fn classify_plugin_page(page: &Value) -> (CoverageStatus, bool, Option<Strin
         return (
             CoverageStatus::Partial,
             has_more,
+            partial_slice,
             Some("plugin result payload is missing".into()),
         );
     };
@@ -374,6 +434,7 @@ pub fn classify_plugin_page(page: &Value) -> (CoverageStatus, bool, Option<Strin
         return (
             CoverageStatus::Partial,
             has_more,
+            partial_slice,
             Some("plugin did not report structured coverage metadata".into()),
         );
     };
@@ -387,12 +448,13 @@ pub fn classify_plugin_page(page: &Value) -> (CoverageStatus, bool, Option<Strin
             .as_str()
             .map(|s| s.chars().take(160).collect::<String>())
             .unwrap_or_else(|| "plugin coverage reported failure".into());
-        return (CoverageStatus::Failed, false, Some(err));
+        return (CoverageStatus::Failed, false, partial_slice, Some(err));
     }
     if matches!(cov_status, "cancelled" | "canceled") || coverage["cancelled"] == true {
         return (
             CoverageStatus::Cancelled,
             false,
+            partial_slice,
             Some("plugin coverage reported cancellation".into()),
         );
     }
@@ -400,6 +462,7 @@ pub fn classify_plugin_page(page: &Value) -> (CoverageStatus, bool, Option<Strin
         return (
             CoverageStatus::Unsupported,
             false,
+            partial_slice,
             Some("unsupported plugin target or operation".into()),
         );
     }
@@ -408,6 +471,7 @@ pub fn classify_plugin_page(page: &Value) -> (CoverageStatus, bool, Option<Strin
         "budget_limited" | "limited" | "storage_limit" | "site_budget"
     ) || coverage["budget_exhausted"] == true
         || coverage["budget_limited"] == true
+        || coverage["work_budget_exhausted"] == true
         || coverage["truncated"] == true
         || coverage["queries"].as_array().is_some_and(|qs| {
             qs.iter()
@@ -417,6 +481,7 @@ pub fn classify_plugin_page(page: &Value) -> (CoverageStatus, bool, Option<Strin
         return (
             CoverageStatus::BudgetLimited,
             has_more,
+            partial_slice,
             Some("plugin query or site budget reached".into()),
         );
     }
@@ -424,22 +489,21 @@ pub fn classify_plugin_page(page: &Value) -> (CoverageStatus, bool, Option<Strin
         return (
             CoverageStatus::Partial,
             true,
+            partial_slice,
             Some("plugin coverage indicates scan is still in progress".into()),
         );
     }
 
-    let has_diagnostics = coverage["diagnostics"]
-        .as_array()
-        .is_some_and(|d| !d.is_empty())
-        || coverage["errors"].as_array().is_some_and(|e| !e.is_empty())
-        || coverage["registry_errors"]
-            .as_array()
-            .is_some_and(|e| !e.is_empty());
-    let explicit_incomplete = matches!(cov_status, "partial" | "incomplete")
+    let has_diagnostics = has_nonempty_array(coverage, "diagnostics")
+        || has_nonempty_array(coverage, "errors")
+        || has_nonempty_array(coverage, "registry_errors")
+        || has_nonempty_array(coverage, "unresolved_sites");
+    let explicit_incomplete = matches!(cov_status, "partial" | "incomplete" | "unresolved")
         || coverage["complete"] == false
         || coverage["sink_scan_complete"] == false
         || coverage["coverage_complete"] == false
         || coverage["scan_complete"] == false
+        || coverage["page_proofs_complete"] == false
         || coverage["diagnostics_truncated"] == true
         || coverage["errors_truncated"] == true
         || has_diagnostics;
@@ -447,21 +511,8 @@ pub fn classify_plugin_page(page: &Value) -> (CoverageStatus, bool, Option<Strin
         return (
             CoverageStatus::Partial,
             has_more,
+            partial_slice,
             Some("plugin scan hit analysis limits or recorded diagnostics".into()),
-        );
-    }
-    if has_more {
-        return (
-            CoverageStatus::Partial,
-            true,
-            Some("more plugin result pages remain".into()),
-        );
-    }
-    if partial_slice {
-        return (
-            CoverageStatus::Partial,
-            false,
-            Some("plugin result page started after offset 0; prior items are omitted".into()),
         );
     }
 
@@ -479,11 +530,36 @@ pub fn classify_plugin_page(page: &Value) -> (CoverageStatus, bool, Option<Strin
     if !explicit_complete {
         return (
             CoverageStatus::Partial,
-            false,
+            has_more,
+            partial_slice,
             Some("plugin coverage did not explicitly confirm completion".into()),
         );
     }
 
+    (CoverageStatus::Complete, has_more, partial_slice, None)
+}
+
+/// Classify a plugin analysis page (used by both MCP `run_plugin_analysis` /
+/// `get_plugin_analysis` and GUI `ResultsWindow`).
+pub fn classify_plugin_page(page: &Value) -> (CoverageStatus, bool, Option<String>) {
+    let (analysis_status, has_more, partial_slice, reason) = classify_plugin_page_detail(page);
+    if !analysis_status.is_complete() {
+        return (analysis_status, has_more, reason);
+    }
+    if has_more {
+        return (
+            CoverageStatus::Partial,
+            true,
+            Some("more plugin result pages remain".into()),
+        );
+    }
+    if partial_slice {
+        return (
+            CoverageStatus::Partial,
+            false,
+            Some("plugin result page started after offset 0; prior items are omitted".into()),
+        );
+    }
     (CoverageStatus::Complete, false, None)
 }
 
@@ -496,20 +572,17 @@ pub fn classify_mcp_result(tool: &str, data: &Value) -> Value {
 
     match tool {
         "run_plugin_analysis" | "get_plugin_analysis" => {
-            let (status, more, reason) = classify_plugin_page(data);
-            let page_ok = matches!(status, CoverageStatus::Complete)
-                || (matches!(status, CoverageStatus::Partial)
-                    && (partial_slice || more)
-                    && data["status"] == "complete");
-            return summary_json_scoped(
-                status,
-                more,
-                reason.as_deref(),
+            let (analysis_status, more, slice, reason) = classify_plugin_page_detail(data);
+            return Classification {
+                analysis_status,
+                has_more: more,
+                partial_slice: slice,
+                reason,
                 empty,
-                (partial_slice || more).then_some(page_ok),
-                None,
-                has_nonzero_cumulative_total(data),
-            );
+                cumulative_scan_complete: None,
+                has_prior_or_cumulative_matches: has_nonzero_cumulative_total(data),
+            }
+            .into_json();
         }
         "start_source_search" | "get_source_search_status" | "get_source_search_results" => {
             let status_str = data["status"].as_str().unwrap_or("");
@@ -517,7 +590,14 @@ pub fn classify_mcp_result(tool: &str, data: &Value) -> Value {
                 || data["coverage"]["prior_coverage_unknown"] == true;
             let results_nonzero_offset =
                 tool == "get_source_search_results" && data["offset"].as_u64().unwrap_or(0) > 0;
-            let (status, reason): (CoverageStatus, Option<&str>) = match status_str {
+            let job_errors = data["coverage"]["page_error_count"].as_u64().unwrap_or(0) > 0
+                || data["coverage"]["truncated_resources"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    > 0
+                || data["coverage"]["errors_truncated"] == true
+                || has_nonempty_array(data, "errors");
+            let (analysis_status, reason): (CoverageStatus, Option<&str>) = match status_str {
                 "cancelled" => (
                     CoverageStatus::Cancelled,
                     Some("source search job cancelled"),
@@ -534,7 +614,8 @@ pub fn classify_mcp_result(tool: &str, data: &Value) -> Value {
                 ),
                 _ if data["coverage_complete"] == false
                     || data["scan_complete"] == false
-                    || job_partial_origin =>
+                    || job_partial_origin
+                    || job_errors =>
                 {
                     (
                         CoverageStatus::Partial,
@@ -543,68 +624,47 @@ pub fn classify_mcp_result(tool: &str, data: &Value) -> Value {
                         ),
                     )
                 }
-                _ if has_more => (CoverageStatus::Partial, Some("more result pages remain")),
-                _ if results_nonzero_offset => (
-                    CoverageStatus::Partial,
-                    Some("result page started after offset 0; prior items are omitted"),
-                ),
                 _ => (CoverageStatus::Complete, None),
             };
             let cumulative_done = status_str == "complete"
                 && data["coverage_complete"] == true
                 && data["scan_complete"] == true
-                && !job_partial_origin;
-            let page_ok = status_str != "cancelled"
-                && status_str != "failed"
-                && status_str != "running"
-                && status_str != "storage_limit"
-                && data["response_budget_limited"] != true;
-            return summary_json_scoped(
-                status,
+                && !job_partial_origin
+                && !job_errors;
+            return Classification {
+                analysis_status,
                 has_more,
-                reason,
+                partial_slice: results_nonzero_offset,
+                reason: reason.map(str::to_owned),
                 empty,
-                (results_nonzero_offset || has_more).then_some(page_ok),
-                Some(cumulative_done),
-                has_nonzero_cumulative_total(data),
-            );
+                cumulative_scan_complete: Some(cumulative_done),
+                has_prior_or_cumulative_matches: has_nonzero_cumulative_total(data),
+            }
+            .into_json();
         }
         "get_call_graph" => {
-            let (status, more, reason) = classify_call_graph_entry(data);
-            let outgoing_missing_body =
-                matches!(data["direction"].as_str(), Some("callees" | "both"))
-                    && !matches!(
-                        data["root_body_kind"]
-                            .as_str()
-                            .or_else(|| data["root_body"].as_str())
-                            .unwrap_or("code"),
-                        "" | "code"
-                    );
-            let page_ok = (partial_slice || more)
-                && data["scan_complete"] != false
-                && data["root_resolution_complete"] != false
-                && data["response_budget_limited"] != true
-                && data["truncated"] != true
-                && !outgoing_missing_body;
-            return summary_json_scoped(
-                status,
-                more,
-                reason,
+            let (analysis_status, more, slice, reason) = classify_call_graph_analysis(data);
+            return Classification {
+                analysis_status,
+                has_more: more,
+                partial_slice: slice,
+                reason: reason.map(str::to_owned),
                 empty,
-                (partial_slice || more).then_some(page_ok),
-                None,
-                has_nonzero_cumulative_total(data),
-            );
+                cumulative_scan_complete: None,
+                has_prior_or_cumulative_matches: has_nonzero_cumulative_total(data),
+            }
+            .into_json();
         }
         "get_call_graph_batch" => {
-            let mut worst = CoverageStatus::Complete;
+            let mut worst_analysis = CoverageStatus::Complete;
             let mut reason: Option<&str> = None;
             let mut any_more = has_more || data["complete"] == false;
+            let mut any_partial_slice = partial_slice;
             let mut escalate = |next: CoverageStatus, why: &'static str| {
-                if next.severity_rank() > worst.severity_rank() {
-                    worst = next;
+                if next.severity_rank() > worst_analysis.severity_rank() {
+                    worst_analysis = next;
                     reason = Some(why);
-                } else if next == worst && reason.is_none() {
+                } else if next == worst_analysis && reason.is_none() {
                     reason = Some(why);
                 }
             };
@@ -613,15 +673,6 @@ pub fn classify_mcp_result(tool: &str, data: &Value) -> Value {
                 escalate(
                     CoverageStatus::BudgetLimited,
                     "batch call graph clipped at response budget",
-                );
-            }
-            if data["complete"] == false || has_more {
-                escalate(CoverageStatus::Partial, "more batch roots or pages remain");
-            }
-            if partial_slice {
-                escalate(
-                    CoverageStatus::Partial,
-                    "batch started after method_offset 0; earlier roots are omitted",
                 );
             }
             if let Some(summaries) = data["root_summaries"].as_array() {
@@ -635,10 +686,7 @@ pub fn classify_mcp_result(tool: &str, data: &Value) -> Value {
                             );
                         }
                         Some("before_method_offset") => {
-                            escalate(
-                                CoverageStatus::Partial,
-                                "earlier batch roots precede method_offset",
-                            );
+                            any_partial_slice = true;
                         }
                         _ => {}
                     }
@@ -656,10 +704,10 @@ pub fn classify_mcp_result(tool: &str, data: &Value) -> Value {
                         continue;
                     }
                     let child = entry.get("data").unwrap_or(entry);
-                    let (child_status, child_more, child_reason) = classify_call_graph_entry(child);
-                    if child_more {
-                        any_more = true;
-                    }
+                    let (child_status, child_more, child_slice, child_reason) =
+                        classify_call_graph_analysis(child);
+                    any_more |= child_more;
+                    any_partial_slice |= child_slice;
                     if !child_status.is_complete() {
                         escalate(
                             child_status,
@@ -673,14 +721,30 @@ pub fn classify_mcp_result(tool: &str, data: &Value) -> Value {
                 if processed_count > 0
                     && error_count == processed_count
                     && !any_more
-                    && !partial_slice
+                    && !any_partial_slice
                 {
                     escalate(CoverageStatus::Failed, "all batch queries failed");
                 } else {
                     escalate(CoverageStatus::Partial, "one or more batch queries failed");
                 }
             }
-            return summary_json(worst, any_more, reason, empty);
+            let final_reason = reason.or(if any_more {
+                Some("more batch roots or pages remain")
+            } else if any_partial_slice {
+                Some("batch started after offset 0; earlier roots or edges are omitted")
+            } else {
+                None
+            });
+            return Classification {
+                analysis_status: worst_analysis,
+                has_more: any_more,
+                partial_slice: any_partial_slice,
+                reason: final_reason.map(str::to_owned),
+                empty,
+                cumulative_scan_complete: None,
+                has_prior_or_cumulative_matches: has_nonzero_cumulative_total(data),
+            }
+            .into_json();
         }
         "search_method_source" | "search_class_source" => {
             let boundary = data["page_boundary"].as_str().unwrap_or("");
@@ -702,59 +766,55 @@ pub fn classify_mcp_result(tool: &str, data: &Value) -> Value {
                 .as_u64()
                 .unwrap_or(0)
                 > 0;
-            let (status, reason) = if budget_hit {
+            let (analysis_status, reason) = if budget_hit {
                 (
                     CoverageStatus::BudgetLimited,
                     Some("source search stopped at page budget; resume with next_cursor"),
                 )
-            } else if data["coverage_complete"] == false
-                || data["scan_complete"] == false
-                || omitted
+            } else if omitted
                 || skipped_lines
-                || has_more
+                || (data["scan_complete"] == false && !has_more)
+                || (data["coverage_complete"] == false && !has_more && !partial_slice)
             {
                 (
                     CoverageStatus::Partial,
-                    Some("source search has skipped lines, omitted methods, or remaining pages"),
-                )
-            } else if partial_slice {
-                (
-                    CoverageStatus::Partial,
-                    Some(
-                        "continuation page started after line 1; earlier lines or matches are not covered by this page",
-                    ),
+                    Some("source search has skipped lines, omitted methods, or incomplete scan"),
                 )
             } else {
                 (CoverageStatus::Complete, None)
             };
-            let page_ok = !budget_hit && !skipped_lines && !omitted;
-            return summary_json_scoped(
-                status,
+            return Classification {
+                analysis_status,
                 has_more,
-                reason,
+                partial_slice,
+                reason: reason.map(str::to_owned),
                 empty,
-                (partial_slice || has_more || budget_hit).then_some(page_ok),
-                None,
-                false,
-            );
+                cumulative_scan_complete: None,
+                has_prior_or_cumulative_matches: false,
+            }
+            .into_json();
         }
         "search_code" => {
             let boundary = data["scan_boundary"].as_str().unwrap_or("");
             let budget_hit = matches!(
                 boundary,
                 "time_budget" | "hit_limit" | "class_limit" | "budget" | "output_budget"
-            );
-            let has_gaps = (data["coverage_complete"] == false && !has_more)
+            ) || data["response_budget_limited"] == true
+                || data["budget_exhausted"] == true;
+            let has_gaps = ((data["coverage_complete"] == false || data["scan_complete"] == false)
+                && !has_more)
                 || data["page_error_count"].as_u64().unwrap_or(0) > 0
                 || data["truncated_resources"].as_u64().unwrap_or(0) > 0
                 || data["errors_truncated"] == true
-                || data["page_status"]["complete"] == false;
+                || data["page_status"]["complete"] == false
+                || has_nonempty_array(data, "errors");
             let is_identifier_scan =
                 data["mode"] == "identifiers" && data["execution_mode"] == "scan";
             let cumulative_done = if is_identifier_scan {
                 Some(
                     !has_more
                         && !has_gaps
+                        && !budget_hit
                         && data["coverage_complete"] == true
                         && data["exhausted"] == true
                         && data["offset"].as_u64().unwrap_or(0) == 0,
@@ -762,130 +822,179 @@ pub fn classify_mcp_result(tool: &str, data: &Value) -> Value {
             } else {
                 None
             };
-            let (status, reason) = if budget_hit {
+            let (analysis_status, reason) = if budget_hit {
                 (
                     CoverageStatus::BudgetLimited,
                     Some("search page reached time or result budget; resume with next_cursor"),
                 )
-            } else if has_gaps || has_more {
-                (
-                    CoverageStatus::Partial,
-                    Some("search has remaining pages or coverage diagnostics"),
-                )
-            } else if partial_slice {
+            } else if has_gaps {
                 (
                     CoverageStatus::Partial,
                     Some(
-                        "search page started after the beginning (offset/cursor); prior matches or diagnostics are not covered by this page",
-                    ),
-                )
-            } else if empty && has_nonzero_cumulative_total(data) {
-                (
-                    CoverageStatus::Partial,
-                    Some(
-                        "earlier pages matched this query; this empty continuation page does not establish absence",
+                        "search recorded errors, truncated resources, or incomplete scan coverage",
                     ),
                 )
             } else {
                 (CoverageStatus::Complete, None)
             };
-            let page_ok = !budget_hit && !has_gaps;
-            return summary_json_scoped(
-                status,
+            // Preserve partial classification for empty tail pages when cumulative
+            // matches exist even if a producer did not emit offset/cursor origin.
+            let effective_partial_slice =
+                partial_slice || (empty && has_nonzero_cumulative_total(data));
+            return Classification {
+                analysis_status,
                 has_more,
-                reason,
+                partial_slice: effective_partial_slice,
+                reason: reason.map(str::to_owned),
                 empty,
-                (partial_slice
-                    || has_more
-                    || budget_hit
-                    || (empty && has_nonzero_cumulative_total(data)))
-                .then_some(page_ok),
-                cumulative_done,
-                has_nonzero_cumulative_total(data),
-            );
+                cumulative_scan_complete: cumulative_done,
+                has_prior_or_cumulative_matches: has_nonzero_cumulative_total(data),
+            }
+            .into_json();
         }
         "get_class_source" | "get_method_source" => {
             let omitted = data["source_coverage"]["counts"]["omitted"]
                 .as_u64()
                 .unwrap_or(0)
                 > 0;
-            let (status, reason) = if omitted {
+            let (analysis_status, reason) = if omitted {
                 (
                     CoverageStatus::Partial,
                     Some("some methods were omitted from reconstructed source"),
                 )
-            } else if has_more || data["truncated"] == true || partial_slice {
+            } else if data["truncated"] == true || data["range_truncated"] == true {
+                (
+                    CoverageStatus::BudgetLimited,
+                    Some("source document was truncated at the page size limit"),
+                )
+            } else if data["scan_complete"] == false {
                 (
                     CoverageStatus::Partial,
-                    Some("response covers a partial slice of the source document"),
+                    Some("source reconstruction was incomplete"),
                 )
             } else {
                 (CoverageStatus::Complete, None)
             };
-            return summary_json_scoped(
-                status,
+            return Classification {
+                analysis_status,
                 has_more,
-                reason,
+                partial_slice,
+                reason: reason.map(str::to_owned),
                 empty,
-                (partial_slice || has_more).then_some(!omitted && data["truncated"] != true),
-                None,
-                false,
-            );
+                cumulative_scan_complete: None,
+                has_prior_or_cumulative_matches: false,
+            }
+            .into_json();
         }
         _ => {}
     }
 
-    let (status, reason) = if data["status"] == "cancelled" {
-        (CoverageStatus::Cancelled, Some("analysis cancelled"))
-    } else if data["status"] == "failed" {
-        (CoverageStatus::Failed, Some("analysis failed"))
-    } else if data["unsupported"] == true || data["status"] == "unsupported" {
-        (
-            CoverageStatus::Unsupported,
-            Some("requested target or operation is unsupported"),
-        )
-    } else if data["response_budget_limited"] == true
-        || data["budget_exhausted"] == true
-        || data["truncated"] == true
-        || data["errors_truncated"] == true
-    {
-        (
-            CoverageStatus::BudgetLimited,
-            Some("results clipped at a configured budget limit"),
-        )
-    } else if data["coverage_complete"] == false
-        || data["scan_complete"] == false
-        || data["complete"] == false
-        || has_more
-    {
-        (
-            CoverageStatus::Partial,
-            Some("partial coverage or additional pages remain"),
-        )
-    } else if partial_slice {
-        (
-            CoverageStatus::Partial,
-            Some("page started after offset 0; prior items are omitted from this page"),
-        )
-    } else {
-        (CoverageStatus::Complete, None)
-    };
-    let page_ok = data["coverage_complete"] != false
-        && data["scan_complete"] != false
-        && data["complete"] != false
-        && data["response_budget_limited"] != true
-        && data["budget_exhausted"] != true
-        && data["truncated"] != true
-        && data["errors_truncated"] != true;
-    summary_json_scoped(
-        status,
+    let cov = data.get("coverage").filter(|v| v.is_object());
+    let cov_budget = cov.is_some_and(|c| {
+        c["work_budget_exhausted"] == true
+            || c["receiver_limit_reached"] == true
+            || c["creation_budget_exhausted"] == true
+            || c["budget_exhausted"] == true
+            || c["budget_limited"] == true
+            || c["truncated"] == true
+            || c["retrofit_creation"]["budget_exhausted"] == true
+            || c["creation_sites_truncated"].as_u64().unwrap_or(0) > 0
+            || c["retrofit_creation"]["sites_truncated"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0
+    });
+    let cov_unresolved = cov.is_some_and(|c| {
+        c["unresolved_receivers"].as_u64().unwrap_or(0) > 0
+            || c["unproven_subtype_classes"].as_u64().unwrap_or(0) > 0
+            || c["retrofit_recovery_complete"] == false
+            || c["creation_unsupported_methods"].as_u64().unwrap_or(0) > 0
+            || c["retrofit_creation"]["unsupported_methods"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0
+    });
+    let cov_incomplete = cov.is_some_and(|c| {
+        c["complete"] == false
+            || c["scan_complete"] == false
+            || c["coverage_complete"] == false
+            || c["declared_edge_scan_complete"] == false
+    });
+    let sub_coverage_incomplete = data["compose_coverage"]["complete"] == false
+        || data["compose_coverage"]["scan_complete"] == false
+        || data["hotwire_coverage"]["failed_array_methods"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+        || data["hotwire_coverage"]["truncated_array_evidence"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0;
+    let unresolved_evidence = data["page_proofs_complete"] == false
+        || has_nonempty_array(data, "unresolved_sites")
+        || has_nonempty_array(data, "unresolved_call_sites")
+        || data["declaration_resolved"] == false
+        || data["counts_complete"] == false
+        || data["unresolved_access_count"].as_u64().unwrap_or(0) > 0
+        || data["attribute_semantics_complete"] == false
+        || data["unresolved_attribute_count"].as_u64().unwrap_or(0) > 0
+        || matches!(data["status"].as_str(), Some("unresolved" | "unknown"))
+        || cov_unresolved;
+    let scan_errors = has_nonempty_array(data, "scan_errors")
+        || has_nonempty_array(data, "errors")
+        || data["failed_methods"].as_u64().unwrap_or(0) > 0
+        || data["failed_files"].as_u64().unwrap_or(0) > 0;
+
+    let (analysis_status, reason) =
+        if matches!(data["status"].as_str(), Some("cancelled" | "canceled")) {
+            (CoverageStatus::Cancelled, Some("analysis cancelled"))
+        } else if matches!(data["status"].as_str(), Some("failed" | "error")) {
+            (CoverageStatus::Failed, Some("analysis failed"))
+        } else if data["unsupported"] == true || data["status"] == "unsupported" {
+            (
+                CoverageStatus::Unsupported,
+                Some("requested target or operation is unsupported"),
+            )
+        } else if data["response_budget_limited"] == true
+            || data["budget_exhausted"] == true
+            || data["budget_limited"] == true
+            || data["truncated"] == true
+            || data["errors_truncated"] == true
+            || cov_budget
+        {
+            (
+                CoverageStatus::BudgetLimited,
+                Some("results clipped at a configured budget limit"),
+            )
+        } else if unresolved_evidence {
+            (
+                CoverageStatus::Partial,
+                Some("unresolved candidates or proofs prevent establishing complete coverage"),
+            )
+        } else if scan_errors
+            || data["coverage_complete"] == false
+            || data["scan_complete"] == false
+            || data["complete"] == false
+            || cov_incomplete
+            || sub_coverage_incomplete
+        {
+            (
+                CoverageStatus::Partial,
+                Some("analysis scan was incomplete or recorded errors"),
+            )
+        } else {
+            (CoverageStatus::Complete, None)
+        };
+    Classification {
+        analysis_status,
         has_more,
-        reason,
+        partial_slice,
+        reason: reason.map(str::to_owned),
         empty,
-        (partial_slice || has_more).then_some(page_ok),
-        None,
-        has_nonzero_cumulative_total(data),
-    )
+        cumulative_scan_complete: None,
+        has_prior_or_cumulative_matches: has_nonzero_cumulative_total(data),
+    }
+    .into_json()
 }
 
 pub fn should_attach(tool: &str) -> bool {
@@ -1420,5 +1529,350 @@ mod tests {
         assert_eq!(full_negative["complete"], true);
         assert_eq!(full_negative["complete_negative_valid"], true);
         assert!(full_negative.get("reason").is_none());
+    }
+
+    fn assert_coverage_invariants(summary: &Value, context: &str) {
+        let status = summary["status"].as_str().expect("status must be string");
+        let complete = summary["complete"].as_bool().expect("complete bool");
+        let neg_valid = summary["complete_negative_valid"]
+            .as_bool()
+            .expect("complete_negative_valid bool");
+        let page_complete = summary.get("page_complete").and_then(Value::as_bool);
+
+        assert_eq!(
+            complete,
+            status == "complete",
+            "{context}: complete/status mismatch: {summary}"
+        );
+        if complete {
+            assert!(
+                page_complete.is_none(),
+                "{context}: complete response should omit page_complete: {summary}"
+            );
+            assert!(
+                summary.get("reason").is_none(),
+                "{context}: complete response should omit reason: {summary}"
+            );
+        }
+        if neg_valid {
+            assert!(
+                complete && status == "complete",
+                "{context}: complete_negative_valid=true requires complete status: {summary}"
+            );
+        }
+        if matches!(
+            status,
+            "budget_limited" | "unsupported" | "failed" | "cancelled"
+        ) {
+            assert_ne!(
+                page_complete,
+                Some(true),
+                "{context}: non-pagination status {status} must NEVER report page_complete=true: {summary}"
+            );
+            assert!(!complete && !neg_valid, "{context}: {summary}");
+        }
+        if page_complete == Some(true) {
+            assert_eq!(
+                status, "partial",
+                "{context}: page_complete=true is only valid on clean paginated partial responses: {summary}"
+            );
+            assert!(!complete && !neg_valid, "{context}: {summary}");
+        }
+    }
+
+    #[test]
+    fn p1_unresolved_evidence_and_explicit_scan_complete_false_never_certify_negative() {
+        // 1. Exact resolve_switch_case_callers reproduction from navigation.apk
+        let switch_unresolved = classify_mcp_result(
+            "resolve_switch_case_callers",
+            &json!({
+                "class_id": "sample.Target",
+                "case": 0,
+                "items": [],
+                "candidate_sites_examined": 2,
+                "unresolved_sites": [
+                    {"caller_method_id": "a.B.c()V", "call_site_offset": 10, "reason": "no proof"},
+                    {"caller_method_id": "a.B.d()V", "call_site_offset": 20, "reason": "no proof"}
+                ],
+                "scan_complete": true,
+                "page_proofs_complete": false,
+                "started_from_beginning": true,
+                "resumed_from_cursor": false,
+                "next_cursor": null
+            }),
+        );
+        assert_coverage_invariants(&switch_unresolved, "switch_unresolved");
+        assert_eq!(switch_unresolved["status"], "partial");
+        assert_eq!(switch_unresolved["complete"], false);
+        assert_eq!(switch_unresolved["complete_negative_valid"], false);
+
+        // Genuine complete negative on resolve_switch_case_callers (zero unresolved sites, full scan)
+        let switch_clean_zero = classify_mcp_result(
+            "resolve_switch_case_callers",
+            &json!({
+                "class_id": "sample.Target",
+                "case": 99,
+                "items": [],
+                "candidate_sites_examined": 0,
+                "unresolved_sites": [],
+                "scan_complete": true,
+                "page_proofs_complete": true,
+                "started_from_beginning": true,
+                "resumed_from_cursor": false,
+                "next_cursor": null
+            }),
+        );
+        assert_coverage_invariants(&switch_clean_zero, "switch_clean_zero");
+        assert_eq!(switch_clean_zero["status"], "complete");
+        assert_eq!(switch_clean_zero["complete"], true);
+        assert_eq!(switch_clean_zero["complete_negative_valid"], true);
+
+        // 2. get_call_graph with argument_filter leaving empty call_sites + unresolved_call_sites
+        let cg_unresolved_args = classify_mcp_result(
+            "get_call_graph",
+            &json!({
+                "projection": "call_sites",
+                "direction": "callers",
+                "call_sites": [],
+                "unresolved_call_sites": [{"caller_method_id": "a.B.c()V", "reason": "non-constant"}],
+                "argument_filter": {"matched": 0, "excluded": 0, "unresolved": 1},
+                "root_resolution_complete": true,
+                "root_body_kind": "code",
+                "scan_complete": true,
+                "offset": 1,
+                "next_offset": null
+            }),
+        );
+        assert_coverage_invariants(&cg_unresolved_args, "cg_unresolved_args");
+        assert_eq!(cg_unresolved_args["status"], "partial");
+        assert_eq!(cg_unresolved_args["page_complete"], false);
+        assert_eq!(cg_unresolved_args["complete_negative_valid"], false);
+
+        // 3. get_hook_targets nested coverage budget / unresolved receivers
+        let hook_unresolved = classify_mcp_result(
+            "get_hook_targets",
+            &json!({
+                "items": [],
+                "total": 0,
+                "offset": 0,
+                "next_offset": null,
+                "coverage": {
+                    "scan_complete": true,
+                    "unresolved_receivers": 2,
+                    "unproven_subtype_classes": 0,
+                    "work_budget_exhausted": false,
+                    "receiver_limit_reached": false
+                }
+            }),
+        );
+        assert_coverage_invariants(&hook_unresolved, "hook_unresolved");
+        assert_eq!(hook_unresolved["status"], "partial");
+        assert_eq!(hook_unresolved["complete_negative_valid"], false);
+
+        let hook_budget = classify_mcp_result(
+            "get_hook_targets",
+            &json!({
+                "items": [],
+                "total": 0,
+                "offset": 1,
+                "next_offset": null,
+                "coverage": {
+                    "scan_complete": false,
+                    "unresolved_receivers": 0,
+                    "work_budget_exhausted": true,
+                    "receiver_limit_reached": false
+                }
+            }),
+        );
+        assert_coverage_invariants(&hook_budget, "hook_budget");
+        assert_eq!(hook_budget["status"], "budget_limited");
+        assert_eq!(hook_budget["page_complete"], false);
+
+        // 4. find_network_stacks nested coverage budget/incomplete
+        let net_budget = classify_mcp_result(
+            "find_network_stacks",
+            &json!({
+                "items": [],
+                "offset": 1,
+                "next_offset": null,
+                "coverage": {
+                    "complete": false,
+                    "scan_complete": false,
+                    "work_budget_exhausted": true
+                }
+            }),
+        );
+        assert_coverage_invariants(&net_budget, "net_budget");
+        assert_eq!(net_budget["status"], "budget_limited");
+        assert_eq!(net_budget["page_complete"], false);
+
+        // 5. find_config_key_consumers non-empty scan_errors
+        let cfg_err = classify_mcp_result(
+            "find_config_key_consumers",
+            &json!({
+                "items": [],
+                "total": 0,
+                "offset": 0,
+                "next_offset": null,
+                "scan_errors": [{"method_id": "a.B.c()V", "error": "decode error"}]
+            }),
+        );
+        assert_coverage_invariants(&cfg_err, "cfg_err");
+        assert_eq!(cfg_err["status"], "partial");
+        assert_eq!(cfg_err["complete_negative_valid"], false);
+
+        // 6. search_code explicit scan_complete=false must not be overlooked
+        let sc_incomplete = classify_mcp_result(
+            "search_code",
+            &json!({
+                "items": [],
+                "offset": 0,
+                "started_from_beginning": true,
+                "exhausted": true,
+                "scan_complete": false,
+                "scan_boundary": "exhausted",
+                "page_error_count": 0,
+                "truncated_resources": 0,
+                "errors_truncated": false,
+                "page_status": {"complete": true}
+            }),
+        );
+        assert_coverage_invariants(&sc_incomplete, "sc_incomplete");
+        assert_eq!(sc_incomplete["status"], "partial");
+        assert_eq!(sc_incomplete["complete_negative_valid"], false);
+
+        // 7. get_lambda_branch / get_guard_summary unresolved/unknown status
+        for (tool, status_val) in [
+            ("get_lambda_branch", "unresolved"),
+            ("get_guard_summary", "unknown"),
+        ] {
+            let res = classify_mcp_result(tool, &json!({"status": status_val}));
+            assert_coverage_invariants(&res, tool);
+            assert_eq!(res["status"], "partial");
+            assert_eq!(res["complete"], false);
+            assert_eq!(res["complete_negative_valid"], false);
+        }
+    }
+
+    #[test]
+    fn p2_2_page_complete_is_false_on_budget_errors_or_gaps_and_true_on_clean_pagination() {
+        // 1. Exact P2.2 reproduction: get_call_graph with semantic budget skip + offset=1
+        for projection in ["call_sites", "compact"] {
+            let budget_offset = classify_mcp_result(
+                "get_call_graph",
+                &json!({
+                    "projection": projection,
+                    "direction": "callers",
+                    "offset": 1,
+                    "next_offset": null,
+                    "has_more": false,
+                    "root_resolution_complete": true,
+                    "root_body_kind": "code",
+                    "scan_complete": true,
+                    "depth_boundary_reached": false,
+                    "semantic_edges": {"enabled": true, "complete": false, "budget_skips": 1},
+                    "call_sites": [],
+                    "edges": []
+                }),
+            );
+            assert_coverage_invariants(&budget_offset, projection);
+            assert_eq!(budget_offset["status"], "budget_limited");
+            assert_eq!(budget_offset["complete"], false);
+            assert_eq!(budget_offset["complete_negative_valid"], false);
+            assert_eq!(budget_offset["page_complete"], false);
+
+            // Clean continuation page with zero budget skips / gaps -> page_complete=true
+            let clean_offset = classify_mcp_result(
+                "get_call_graph",
+                &json!({
+                    "projection": projection,
+                    "direction": "callers",
+                    "offset": 1,
+                    "next_offset": null,
+                    "has_more": false,
+                    "root_resolution_complete": true,
+                    "root_body_kind": "code",
+                    "scan_complete": true,
+                    "depth_boundary_reached": false,
+                    "semantic_edges": {"enabled": true, "complete": true, "budget_skips": 0},
+                    "call_sites": [{"caller_method_id": "a.B.c()V"}],
+                    "edges": [{"caller_method_id": "a.B.c()V"}]
+                }),
+            );
+            assert_coverage_invariants(&clean_offset, projection);
+            assert_eq!(clean_offset["status"], "partial");
+            assert_eq!(clean_offset["complete"], false);
+            assert_eq!(clean_offset["page_complete"], true);
+        }
+
+        // 2. Plugin result with incomplete coverage and errors + offset > 0 -> page_complete=false!
+        let plugin_incomplete_paged = classify_mcp_result(
+            "get_plugin_analysis",
+            &json!({
+                "status": "complete",
+                "offset": 1,
+                "next_offset": null,
+                "result": {
+                    "title": "Audit",
+                    "items": [{"id": 1}],
+                    "coverage": {
+                        "complete": false,
+                        "errors": ["failed to inspect class"]
+                    }
+                }
+            }),
+        );
+        assert_coverage_invariants(&plugin_incomplete_paged, "plugin_incomplete_paged");
+        assert_eq!(plugin_incomplete_paged["status"], "partial");
+        assert_eq!(plugin_incomplete_paged["complete"], false);
+        assert_eq!(plugin_incomplete_paged["page_complete"], false);
+
+        // Clean paged plugin result with explicit complete coverage -> page_complete=true!
+        let plugin_clean_paged = classify_mcp_result(
+            "get_plugin_analysis",
+            &json!({
+                "status": "complete",
+                "offset": 1,
+                "next_offset": null,
+                "result": {
+                    "title": "Audit",
+                    "items": [{"id": 1}],
+                    "coverage": {
+                        "status": "complete",
+                        "complete": true,
+                        "diagnostics": []
+                    }
+                }
+            }),
+        );
+        assert_coverage_invariants(&plugin_clean_paged, "plugin_clean_paged");
+        assert_eq!(plugin_clean_paged["status"], "partial");
+        assert_eq!(plugin_clean_paged["complete"], false);
+        assert_eq!(plugin_clean_paged["page_complete"], true);
+
+        // 3. Batch call graph with semantic budget skip + method_offset=1 -> page_complete=false
+        let batch_budget_paged = classify_mcp_result(
+            "get_call_graph_batch",
+            &json!({
+                "complete": true,
+                "failed_queries": 0,
+                "method_offset": 1,
+                "next_method_offset": null,
+                "results": [{
+                    "method_id": "sample.Target.doubleValue(I)I",
+                    "data": {
+                        "projection": "compact",
+                        "direction": "callers",
+                        "edges": [],
+                        "root_resolution_complete": true,
+                        "scan_complete": true,
+                        "semantic_edges": {"enabled": true, "complete": false, "budget_skips": 1}
+                    }
+                }]
+            }),
+        );
+        assert_coverage_invariants(&batch_budget_paged, "batch_budget_paged");
+        assert_eq!(batch_budget_paged["status"], "budget_limited");
+        assert_eq!(batch_budget_paged["page_complete"], false);
     }
 }

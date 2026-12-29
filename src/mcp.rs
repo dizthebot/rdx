@@ -2357,11 +2357,16 @@ fn registration_snapshot_with_pruned(
             }
         }
     }
-    let pruned = instance_registry::commit_pruned_batch(
-        directory,
-        &dead_candidates,
-        instance_registry::DISCOVERY_LOCK_WAIT,
-    );
+    let pruned = if dead_candidates.is_empty() {
+        let _ = instance_registry::flush_pending_lifecycle(directory, Duration::ZERO);
+        Vec::new()
+    } else {
+        instance_registry::commit_pruned_batch(
+            directory,
+            &dead_candidates,
+            instance_registry::DISCOVERY_LOCK_WAIT,
+        )
+    };
     out.sort_by(|a, b| a.instance_id.cmp(&b.instance_id));
     Ok((out, complete, pruned))
 }
@@ -7328,6 +7333,182 @@ mod tests {
             eprintln!(
                 "P2.1 contention stale={stale_count}: healthy_lookup={lookup_ms}ms, contended_discovery={disc_ms}ms, uncontended_batch_commit={recover_ms}ms"
             );
+        }
+    }
+
+    #[test]
+    fn review3_p1_switch_case_callers_and_p2_2_call_graph_page_complete_on_navigation_apk() {
+        let dir = TestDir::new();
+        let (_server, record, base) = start(&dir, "navigation.apk");
+
+        // P1 exact reproduction: resolve_switch_case_callers(class_name="sample.Target", case=0)
+        let mut sw = base.clone();
+        sw["class_name"] = json!("sample.Target");
+        sw["case"] = json!(0);
+        let sw_res = remote(&record, "resolve_switch_case_callers", &sw).unwrap();
+        assert!(sw_res["data"]["items"].as_array().unwrap().is_empty());
+        assert!(
+            !sw_res["data"]["unresolved_sites"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "expected unresolved_sites on sample.Target: {}",
+            sw_res["data"]
+        );
+        assert_eq!(sw_res["data"]["page_proofs_complete"], false);
+        assert_eq!(sw_res["data"]["analysis_coverage"]["status"], "partial");
+        assert_eq!(sw_res["data"]["analysis_coverage"]["complete"], false);
+        assert_eq!(
+            sw_res["data"]["analysis_coverage"]["complete_negative_valid"],
+            false
+        );
+
+        // P2.2 exact reproduction: semantic budget skip + offset=1 on both call_sites and compact
+        for projection in ["call_sites", "compact"] {
+            let mut cg = base.clone();
+            cg["method_id"] = json!("sample.Target.doubleValue(I)I");
+            cg["direction"] = json!("callers");
+            cg["depth"] = json!(3);
+            cg["semantic_edges"] = json!(true);
+            cg["semantic_method_limit"] = json!(1);
+            cg["projection"] = json!(projection);
+            cg["limit"] = json!(1);
+            cg["offset"] = json!(1);
+            let res = remote(&record, "get_call_graph", &cg).unwrap();
+            assert_eq!(
+                res["data"]["analysis_coverage"]["status"], "budget_limited",
+                "{projection}: {}",
+                res["data"]["analysis_coverage"]
+            );
+            assert_eq!(res["data"]["analysis_coverage"]["complete"], false);
+            assert_eq!(
+                res["data"]["analysis_coverage"]["complete_negative_valid"],
+                false
+            );
+            assert_eq!(
+                res["data"]["analysis_coverage"]["page_complete"], false,
+                "{projection} budget-limited page must NEVER report page_complete=true: {}",
+                res["data"]["analysis_coverage"]
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review3_p2_1_explicit_closures_preserve_all_stop_reasons_under_lock_contention() {
+        let dir = TestDir::new();
+        let snap = ProjectSnapshot::open(&fixture("hello.apk")).unwrap();
+
+        // Hold an exclusive OS lock on `.lifecycle.lock`.
+        let lock_file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.0.join(".lifecycle.lock"))
+            .unwrap();
+        lock_file.lock().unwrap();
+
+        let cases = [
+            (
+                false,
+                StopReason::ClosedProject,
+                "CLOSED_PROJECT",
+                "project_closed",
+            ),
+            (
+                false,
+                StopReason::DisconnectedGateway,
+                "DISCONNECTED_GATEWAY",
+                "gateway_disconnected",
+            ),
+            (
+                true,
+                StopReason::ClosedProject,
+                "CLOSED_PROJECT",
+                "gui_server_stopped",
+            ),
+            (
+                true,
+                StopReason::NormalShutdown,
+                "CLOSED_PROJECT",
+                "gui_shutdown",
+            ),
+            (
+                true,
+                StopReason::ProjectReplaced,
+                "CLOSED_PROJECT",
+                "project_replaced",
+            ),
+        ];
+
+        let mut recorded = Vec::new();
+        for (is_gui, reason, expected_code, expected_cause) in cases {
+            let server = if is_gui {
+                Server::start_shared_in(snap.clone(), dir.0.clone(), random_id().unwrap()).unwrap()
+            } else {
+                Server::start_in(fixture("hello.apk"), dir.0.clone(), random_id().unwrap()).unwrap()
+            };
+            let id = server.instance_id.clone();
+            let reg_path = server.registration.clone();
+            assert!(reg_path.is_file());
+            server.set_stop_reason(reason);
+            let t0 = std::time::Instant::now();
+            drop(server);
+            let drop_ms = t0.elapsed().as_millis();
+            assert!(!reg_path.exists(), "registration should be removed on stop");
+            // Non-blocking bounded wait (GUI <= 25ms + overhead, headless <= 100ms + overhead; NEVER 2s).
+            assert!(
+                drop_ms < 450,
+                "shutdown for {expected_cause} stalled for {drop_ms}ms under lock contention"
+            );
+            eprintln!("P2.1 explicit drop ({expected_cause}) under lock contention: {drop_ms}ms");
+            recorded.push((id, expected_code, expected_cause));
+        }
+
+        // Pending evidence must NEVER appear as a live registration.
+        let (active, _, _) = registration_snapshot_with_pruned(&dir.0).unwrap();
+        assert!(
+            active.is_empty(),
+            "pending lifecycle events must not appear as live registrations: {active:?}"
+        );
+
+        // Even while `.lifecycle.lock` is STILL held, direct lookup classifies every closed ID accurately.
+        for (id, expected_code, expected_cause) in &recorded {
+            let err = lookup_registration_in(&dir.0, id).unwrap_err();
+            let resp = gateway::tool_response(Err(err));
+            let detail = &resp["result"]["structuredContent"]["error"];
+            assert_eq!(detail["code"], *expected_code);
+            assert_eq!(detail["details"]["reason"], *expected_cause);
+        }
+
+        // Release lock -> discovery/lookup folds pending events into `.lifecycle.log` and empties spool.
+        lock_file.unlock().unwrap();
+        drop(lock_file);
+        let (active_after, _, _) = registration_snapshot_with_pruned(&dir.0).unwrap();
+        assert!(active_after.is_empty());
+
+        let pending_dir = dir.0.join(".lifecycle.pending");
+        let remaining_evt = fs::read_dir(&pending_dir)
+            .map(|rd| {
+                rd.filter_map(Result::ok)
+                    .filter(|e| e.path().extension().is_some_and(|ext| ext == "evt"))
+                    .count()
+            })
+            .unwrap_or(0);
+        assert_eq!(remaining_evt, 0, "pending spool should drain cleanly");
+
+        let log_text = fs::read_to_string(dir.0.join(".lifecycle.log")).unwrap();
+        for (id, expected_code, expected_cause) in &recorded {
+            assert!(
+                log_text.contains(id.as_str()) && log_text.contains(expected_cause),
+                "missing {id} ({expected_cause}) in .lifecycle.log:\n{log_text}"
+            );
+            let err = lookup_registration_in(&dir.0, id).unwrap_err();
+            let resp = gateway::tool_response(Err(err));
+            let detail = &resp["result"]["structuredContent"]["error"];
+            assert_eq!(detail["code"], *expected_code);
+            assert_eq!(detail["details"]["reason"], *expected_cause);
         }
     }
 }

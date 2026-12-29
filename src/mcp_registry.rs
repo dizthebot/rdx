@@ -15,9 +15,12 @@ use std::{
 
 const LIFECYCLE_LOG_NAME: &str = ".lifecycle.log";
 const LIFECYCLE_LOCK_NAME: &str = ".lifecycle.lock";
+const LIFECYCLE_PENDING_DIR: &str = ".lifecycle.pending";
 const MAX_LIFECYCLE_RECORDS: usize = 64;
 const MAX_LIFECYCLE_BYTES: u64 = 64 * 1024;
-const LIFECYCLE_LOCK_WAIT: Duration = Duration::from_secs(2);
+const MAX_PENDING_EVENT_BYTES: u64 = 4096;
+const EXPLICIT_CLOSE_LOCK_WAIT: Duration = Duration::from_millis(100);
+const GUI_CLOSE_LOCK_WAIT: Duration = Duration::from_millis(25);
 pub(super) const DISCOVERY_LOCK_WAIT: Duration = Duration::from_millis(25);
 const MAX_PRUNED_REPORTED: usize = 16;
 
@@ -58,6 +61,147 @@ fn is_safe_directory(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| {
         m.file_type().is_dir() && !m.file_type().is_symlink() && !is_reparse_point(&m)
     })
+}
+
+fn is_safe_owned_directory(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| {
+        if !m.file_type().is_dir() || m.file_type().is_symlink() || is_reparse_point(&m) {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // SAFETY: `geteuid` is thread-safe and infallible.
+            if m.uid() != unsafe { libc::geteuid() } {
+                return false;
+            }
+        }
+        true
+    })
+}
+
+fn is_safe_event_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn ensure_pending_dir(directory: &Path) -> Option<PathBuf> {
+    if !is_safe_directory(directory) {
+        return None;
+    }
+    let pending = directory.join(LIFECYCLE_PENDING_DIR);
+    match fs::create_dir(&pending) {
+        Ok(()) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&pending, fs::Permissions::from_mode(0o700));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => return None,
+    }
+    is_safe_owned_directory(&pending).then_some(pending)
+}
+
+fn read_pending_event_file(path: &Path) -> Option<(Vec<u8>, LifecycleRecord)> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !is_safe_owned_regular(&meta) || meta.len() > MAX_PENDING_EVENT_BYTES {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_PENDING_EVENT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_PENDING_EVENT_BYTES {
+        return None;
+    }
+    let record = serde_json::from_slice::<LifecycleRecord>(&bytes).ok()?;
+    Some((bytes, record))
+}
+
+fn collect_pending_events(directory: &Path) -> Vec<(PathBuf, Vec<u8>, LifecycleRecord)> {
+    let pending = directory.join(LIFECYCLE_PENDING_DIR);
+    if !is_safe_owned_directory(&pending) {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(&pending) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.take(MAX_LIFECYCLE_RECORDS * 2).flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "evt") {
+            continue;
+        }
+        if let Some((bytes, record)) = read_pending_event_file(&path) {
+            out.push((path, bytes, record));
+        }
+    }
+    out.sort_by(|a, b| {
+        a.2.timestamp_unix_ms
+            .cmp(&b.2.timestamp_unix_ms)
+            .then_with(|| a.2.instance_id.cmp(&b.2.instance_id))
+    });
+    out
+}
+
+fn write_pending_event_with<F>(directory: &Path, record: &LifecycleRecord, replace: F) -> bool
+where
+    F: FnOnce(&Path, &Path) -> std::io::Result<()>,
+{
+    if !is_safe_event_id(&record.instance_id) {
+        return false;
+    }
+    let Some(pending) = ensure_pending_dir(directory) else {
+        return false;
+    };
+    let target = pending.join(format!("{}.evt", record.instance_id));
+    if validate_replace_target(&target).is_err() {
+        return false;
+    }
+    // Enforce strict file-count bound on `.lifecycle.pending/` before adding a new entry.
+    if !target.exists() {
+        let existing = collect_pending_events(directory);
+        if existing.len() >= MAX_LIFECYCLE_RECORDS {
+            let to_evict = existing.len() + 1 - MAX_LIFECYCLE_RECORDS;
+            for (old_path, old_bytes, _) in existing.into_iter().take(to_evict) {
+                remove_own(&old_path, &old_bytes);
+            }
+        }
+    }
+    let Ok(payload) = serde_json::to_vec(record) else {
+        return false;
+    };
+    let Ok(nonce) = super::random_id() else {
+        return false;
+    };
+    let tmp = pending.join(format!(".ev.{}.{}.tmp", std::process::id(), &nonce[..16]));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let written = (|| -> std::io::Result<()> {
+        let mut file = options.open(&tmp)?;
+        file.write_all(&payload)?;
+        file.flush()
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+        return false;
+    }
+    if replace(&tmp, &target).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return false;
+    }
+    true
 }
 
 struct HeldLifecycleLock(File);
@@ -295,7 +439,8 @@ fn write_lifecycle_records_locked<F>(
 where
     F: FnOnce(&Path, &Path) -> std::io::Result<()>,
 {
-    if new_records.is_empty() {
+    let pending = collect_pending_events(directory);
+    if new_records.is_empty() && pending.is_empty() {
         return true;
     }
     let target = directory.join(LIFECYCLE_LOG_NAME);
@@ -303,9 +448,20 @@ where
         return false;
     }
     let mut records = read_lifecycle_records(directory);
-    for record in new_records {
-        records.retain(|entry| entry.instance_id != record.instance_id);
-        records.push(record.clone());
+    let mut incoming: Vec<LifecycleRecord> = pending.iter().map(|(_, _, r)| r.clone()).collect();
+    incoming.extend(new_records.iter().cloned());
+    incoming.sort_by_key(|r| r.timestamp_unix_ms);
+    for record in incoming {
+        if let Some(pos) = records
+            .iter()
+            .position(|entry| entry.instance_id == record.instance_id)
+        {
+            if records[pos].timestamp_unix_ms > record.timestamp_unix_ms {
+                continue;
+            }
+            records.remove(pos);
+        }
+        records.push(record);
     }
     if records.len() > MAX_LIFECYCLE_RECORDS {
         let excess = records.len() - MAX_LIFECYCLE_RECORDS;
@@ -344,7 +500,35 @@ where
         let _ = fs::remove_file(&tmp);
         return false;
     }
+    // Only remove drained pending files after the atomic ledger replacement succeeded,
+    // verifying unchanged bytes so a newer concurrent event for the same ID is kept.
+    for (path, bytes, _) in pending {
+        remove_own(&path, &bytes);
+    }
     true
+}
+
+/// Opportunistically fold any pending `.lifecycle.pending/*.evt` records into
+/// `.lifecycle.log` without blocking when contended.
+pub(super) fn flush_pending_lifecycle(directory: &Path, wait_budget: Duration) -> bool {
+    let pending = directory.join(LIFECYCLE_PENDING_DIR);
+    if !is_safe_owned_directory(&pending) {
+        return true;
+    }
+    let has_pending = fs::read_dir(&pending).ok().is_some_and(|mut it| {
+        it.any(|entry| {
+            entry
+                .ok()
+                .is_some_and(|e| e.path().extension().is_some_and(|ext| ext == "evt"))
+        })
+    });
+    if !has_pending {
+        return true;
+    }
+    let Some(_lock) = acquire_lifecycle_lock(directory, wait_budget) else {
+        return false;
+    };
+    write_lifecycle_records_locked(directory, &[], replace_file_atomically)
 }
 
 /// Record a batch of lifecycle transitions under one coordinated cross-process lock
@@ -355,7 +539,7 @@ pub(super) fn record_lifecycle_batch(
     wait_budget: Duration,
 ) -> bool {
     if records.is_empty() {
-        return true;
+        return flush_pending_lifecycle(directory, wait_budget);
     }
     let Some(_lock) = acquire_lifecycle_lock(directory, wait_budget) else {
         return false;
@@ -363,9 +547,25 @@ pub(super) fn record_lifecycle_batch(
     write_lifecycle_records_locked(directory, records, replace_file_atomically)
 }
 
-/// Record a single lifecycle transition for explicit shutdown diagnostics.
+/// Record a single lifecycle transition for explicit shutdown/closure diagnostics.
+/// Uses a short bounded lock wait (`GUI_CLOSE_LOCK_WAIT` for GUI shutdown/replacement,
+/// `EXPLICIT_CLOSE_LOCK_WAIT` for headless closure) so neither GUI nor `close_project`
+/// stalls; under contention or transient failure, persists atomically into the bounded
+/// `.lifecycle.pending/` spool so evidence survives process exit and is folded into
+/// `.lifecycle.log` as soon as the lock is free.
 pub(super) fn record_lifecycle(directory: &Path, record: LifecycleRecord) {
-    let _ = record_lifecycle_batch(directory, &[record], LIFECYCLE_LOCK_WAIT);
+    if !is_safe_directory(directory) {
+        return;
+    }
+    let wait = if record.instance_mode == "gui" {
+        GUI_CLOSE_LOCK_WAIT
+    } else {
+        EXPLICIT_CLOSE_LOCK_WAIT
+    };
+    if record_lifecycle_batch(directory, std::slice::from_ref(&record), wait) {
+        return;
+    }
+    let _ = write_pending_event_with(directory, &record, replace_file_atomically);
 }
 
 pub(super) fn is_owner_absent(owner_pid: Option<u32>) -> bool {
@@ -432,10 +632,37 @@ pub(super) fn commit_pruned_batch(
 }
 
 pub(super) fn lookup_lifecycle(directory: &Path, instance_id: &str) -> Option<LifecycleRecord> {
-    read_lifecycle_records(directory)
+    let pending_record = if is_safe_event_id(instance_id) {
+        let pending_dir = directory.join(LIFECYCLE_PENDING_DIR);
+        if is_safe_owned_directory(&pending_dir) {
+            read_pending_event_file(&pending_dir.join(format!("{instance_id}.evt")))
+                .map(|(_, record)| record)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let committed_record = read_lifecycle_records(directory)
         .into_iter()
         .rev()
-        .find(|entry| entry.instance_id == instance_id)
+        .find(|entry| entry.instance_id == instance_id);
+    // Best-effort non-blocking drain once `.lifecycle.lock` is released.
+    if pending_record.is_some() {
+        let _ = flush_pending_lifecycle(directory, Duration::ZERO);
+    }
+    match (pending_record, committed_record) {
+        (Some(p), Some(c)) => {
+            if p.timestamp_unix_ms >= c.timestamp_unix_ms {
+                Some(p)
+            } else {
+                Some(c)
+            }
+        }
+        (Some(p), None) => Some(p),
+        (None, Some(c)) => Some(c),
+        (None, None) => None,
+    }
 }
 
 /// Forget one explicitly selected discovery record. The caller must verify the
@@ -663,7 +890,7 @@ mod tests {
         assert!(record_lifecycle_batch(
             directory.path(),
             std::slice::from_ref(&initial),
-            LIFECYCLE_LOCK_WAIT,
+            EXPLICIT_CLOSE_LOCK_WAIT,
         ));
         let target = directory.path().join(LIFECYCLE_LOG_NAME);
         let before_bytes = fs::read(&target).unwrap();
@@ -678,7 +905,7 @@ mod tests {
             timestamp_unix_ms: 2000,
         };
         let committed = {
-            let _lock = acquire_lifecycle_lock(directory.path(), LIFECYCLE_LOCK_WAIT).unwrap();
+            let _lock = acquire_lifecycle_lock(directory.path(), EXPLICIT_CLOSE_LOCK_WAIT).unwrap();
             write_lifecycle_records_locked(
                 directory.path(),
                 std::slice::from_ref(&second),
@@ -712,7 +939,7 @@ mod tests {
         assert!(record_lifecycle_batch(
             directory.path(),
             std::slice::from_ref(&second),
-            LIFECYCLE_LOCK_WAIT,
+            EXPLICIT_CLOSE_LOCK_WAIT,
         ));
         assert_eq!(
             lookup_lifecycle(directory.path(), &initial.instance_id),
@@ -808,7 +1035,7 @@ mod tests {
                 owner_pid: Some(std::process::id()),
                 timestamp_unix_ms: 1,
             }],
-            LIFECYCLE_LOCK_WAIT,
+            EXPLICIT_CLOSE_LOCK_WAIT,
         );
         assert!(!ok);
         assert_eq!(fs::read(&outside).unwrap(), b"do not overwrite");
@@ -818,5 +1045,73 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
+    }
+
+    #[test]
+    fn pending_spool_enforces_64_record_bound_and_drains_on_lock_release() {
+        let directory = TestDir::new();
+        let lock = acquire_lifecycle_lock(directory.path(), EXPLICIT_CLOSE_LOCK_WAIT).unwrap();
+
+        // Write 75 records while `.lifecycle.lock` is held; spool must stay <= 64 files.
+        for i in 0..75u64 {
+            let rec = LifecycleRecord {
+                instance_id: format!("{i:064x}"),
+                availability: "closed_project".into(),
+                reason: "gui_shutdown".into(),
+                instance_mode: "gui".into(),
+                owner_pid: Some(std::process::id()),
+                timestamp_unix_ms: 10_000 + i,
+            };
+            assert!(write_pending_event_with(
+                directory.path(),
+                &rec,
+                replace_file_atomically
+            ));
+        }
+        let pending_count = collect_pending_events(directory.path()).len();
+        assert_eq!(pending_count, MAX_LIFECYCLE_RECORDS);
+        // Newest 64 preserved, oldest 11 evicted.
+        assert!(lookup_lifecycle(directory.path(), &format!("{:064x}", 74)).is_some());
+        assert!(lookup_lifecycle(directory.path(), &format!("{:064x}", 11)).is_some());
+        assert!(lookup_lifecycle(directory.path(), &format!("{:064x}", 0)).is_none());
+
+        // Release lock -> flush folds pending into `.lifecycle.log` and empties spool.
+        drop(lock);
+        assert!(flush_pending_lifecycle(
+            directory.path(),
+            EXPLICIT_CLOSE_LOCK_WAIT
+        ));
+        assert!(collect_pending_events(directory.path()).is_empty());
+        assert_eq!(
+            read_lifecycle_records(directory.path()).len(),
+            MAX_LIFECYCLE_RECORDS
+        );
+        assert!(lookup_lifecycle(directory.path(), &format!("{:064x}", 74)).is_some());
+
+        // Symlinked `.lifecycle.pending` directory must be rejected without writing outside.
+        #[cfg(unix)]
+        {
+            let sym_dir = TestDir::new();
+            let outside_dir = TestDir::new();
+            std::os::unix::fs::symlink(
+                outside_dir.path(),
+                sym_dir.path().join(LIFECYCLE_PENDING_DIR),
+            )
+            .unwrap();
+            let rec = LifecycleRecord {
+                instance_id: "9".repeat(64),
+                availability: "closed_project".into(),
+                reason: "project_closed".into(),
+                instance_mode: "headless".into(),
+                owner_pid: Some(std::process::id()),
+                timestamp_unix_ms: 1,
+            };
+            assert!(!write_pending_event_with(
+                sym_dir.path(),
+                &rec,
+                replace_file_atomically
+            ));
+            assert_eq!(fs::read_dir(outside_dir.path()).unwrap().count(), 0);
+        }
     }
 }

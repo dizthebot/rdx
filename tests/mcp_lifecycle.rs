@@ -413,3 +413,99 @@ fn gui_parent_with_pinned_env_and_cleared_child_register_independently() {
     );
     assert!(log.contains(&actual_child_id), "{log}");
 }
+
+/// Review 3 P2.1: Exact end-to-end reproduction of `close_project` while `.lifecycle.lock`
+/// is held longer than the old 2-second timeout AND the closing process exits before the
+/// lock is released.
+#[test]
+fn explicit_close_project_under_long_lock_contention_survives_process_exit() {
+    let home = tempfile::tempdir().unwrap();
+    let apk = hello_apk();
+    let mcp_dir = home.path().join(".rdx/mcp");
+
+    let mut gw = GatewayChild::spawn(home.path(), &[], &[]);
+    let (instance_id, project_id) = gw.open_headless_and_wait(&apk, "contended-close-1");
+
+    // Hold an exclusive OS lock on `.lifecycle.lock` in this parent process.
+    let lock_path = mcp_dir.join(".lifecycle.lock");
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .expect("open .lifecycle.lock");
+    lock_file.lock().expect("acquire exclusive .lifecycle.lock");
+    let lock_acquired = Instant::now();
+
+    // Call close_project while `.lifecycle.lock` is held.
+    let t_close = Instant::now();
+    let closed = gw.call(
+        "close_project",
+        json!({"instance_id": instance_id, "project_id": project_id}),
+    );
+    let close_ms = t_close.elapsed().as_millis();
+    assert_eq!(closed["isError"], false, "close_project failed: {closed}");
+    assert_eq!(closed["structuredContent"]["closed"], true);
+    assert!(
+        close_ms < 600,
+        "close_project stalled for {close_ms}ms under lock contention (expected fast bounded spill)"
+    );
+    assert!(
+        !mcp_dir.join(format!("{instance_id}.json")).exists(),
+        "registration .json must be removed"
+    );
+
+    // Pending evidence must NOT appear as a live registration in list_instances.
+    let listed = gw.call("list_instances", json!({}));
+    assert_eq!(listed["isError"], false);
+    assert!(
+        listed["structuredContent"]["items"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "pending lifecycle evidence appeared as a live registration: {listed}"
+    );
+
+    // Exit the closing process completely while `.lifecycle.lock` is STILL held,
+    // and keep the lock held past the old 2-second timeout (2.2s total).
+    gw.disconnect();
+    let min_hold = Duration::from_millis(2200);
+    if let Some(remaining) = min_hold.checked_sub(lock_acquired.elapsed()) {
+        thread::sleep(remaining);
+    }
+
+    // Release `.lifecycle.lock`.
+    lock_file.unlock().expect("unlock .lifecycle.lock");
+    drop(lock_file);
+
+    // A fresh gateway process must report CLOSED_PROJECT (never UNKNOWN_INSTANCE)
+    // and drain the pending spool into `.lifecycle.log`.
+    let mut inspector = GatewayChild::spawn(home.path(), &[], &[]);
+    let info = inspector.call("get_instance_info", json!({"instance_id": instance_id}));
+    assert_eq!(info["isError"], true, "expected CLOSED_PROJECT: {info}");
+    assert_eq!(
+        info["structuredContent"]["error"]["code"], "CLOSED_PROJECT",
+        "closed project lost lifecycle record under contention: {info}"
+    );
+    assert_eq!(
+        info["structuredContent"]["error"]["details"]["reason"], "project_closed",
+        "unexpected close reason: {info}"
+    );
+    inspector.disconnect();
+
+    let log_text = fs::read_to_string(mcp_dir.join(".lifecycle.log")).expect("read .lifecycle.log");
+    assert!(
+        log_text.contains(&instance_id) && log_text.contains("project_closed"),
+        "pending event was not folded into .lifecycle.log:\n{log_text}"
+    );
+    let remaining_evt = fs::read_dir(mcp_dir.join(".lifecycle.pending"))
+        .map(|rd| {
+            rd.filter_map(Result::ok)
+                .filter(|e| e.path().extension().is_some_and(|ext| ext == "evt"))
+                .count()
+        })
+        .unwrap_or(0);
+    assert_eq!(remaining_evt, 0, "pending spool should be empty after fold");
+    eprintln!("P2.1 multi-process close_project under 2.2s lock contention: close_ms={close_ms}ms");
+}
