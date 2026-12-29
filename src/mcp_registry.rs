@@ -1688,12 +1688,17 @@ mod tests {
                             owner_pid: Some(std::process::id()),
                             timestamp_unix_ms: ts,
                         };
-                        let _ = write_pending_event_with(
+                        // Use the same fallback as record_lifecycle when a busy
+                        // writer or drainer holds the pending lock past the deadline.
+                        if !write_pending_event_with(
                             &d,
                             &rec,
                             EXPLICIT_CLOSE_LOCK_WAIT,
                             replace_file_atomically,
-                        );
+                        ) {
+                            write_overflow_event(&d, &rec)
+                                .unwrap_or_else(|e| panic!("failed to publish {ts}: {e}"));
+                        }
                         let count = read_pending_log_records(&d).len();
                         mp.fetch_max(count, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -1727,6 +1732,18 @@ mod tests {
         assert!(!has_pending_records(directory.path()));
         let committed = read_lifecycle_records(directory.path());
         assert_eq!(committed.len(), MAX_LIFECYCLE_RECORDS);
+        let expected = (0..25u64)
+            .flat_map(|round| (0..6).map(move |writer| 1000 + round * 10 + writer))
+            .rev()
+            .take(MAX_LIFECYCLE_RECORDS);
+        assert!(
+            committed
+                .iter()
+                .rev()
+                .map(|r| r.timestamp_unix_ms)
+                .eq(expected),
+            "expected the newest 64 of all 150 publications: {committed:?}"
+        );
 
         // Simulate interrupted drain: primary `.lifecycle.log` committed, but `.lifecycle.pending.log`
         // was left behind with overlapping records. Re-draining must be idempotent and keep 64 records.
