@@ -157,7 +157,7 @@ impl Controller {
             "worker_finished":state["worker_finished"],"has_more":false,"next_offset":null,
             "poll_offset":offset,"results_exhausted":false,"continuation_available":state["continuation"].is_object(),
             "response_byte_budget":budget,"response_budget_limited":false});
-        let mut bytes = serde_json::to_vec(&result)?.len() + 256;
+        let mut bytes = serde_json::to_vec(&result)?.len() + 512;
         ensure!(
             bytes <= budget,
             "RESULT_TOO_LARGE: increase max_output_bytes"
@@ -195,6 +195,7 @@ impl Controller {
         };
         result["poll_offset"] = json!(end);
         result["results_exhausted"] = json!(!more && finished);
+        crate::analysis_coverage::attach_mcp_coverage("get_source_search_results", &mut result);
         ensure!(
             serde_json::to_vec(&result)?.len() <= budget,
             "RESULT_TOO_LARGE: increase max_output_bytes"

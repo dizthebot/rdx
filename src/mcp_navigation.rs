@@ -636,7 +636,7 @@ pub(super) fn batch(
             result["failed_queries"] = json!(failed + usize::from(is_error));
             result["next_method_offset"] = json!((i + 1 < methods.len()).then_some(i + 1));
             result["complete"] = json!(i + 1 == methods.len());
-            if serde_json::to_vec(&result)?.len() > output_budget {
+            if serde_json::to_vec(&result)?.len() + 256 > output_budget {
                 result["results"].as_array_mut().unwrap().pop();
                 result["root_summaries"][i] = pending;
                 break;
@@ -644,7 +644,7 @@ pub(super) fn batch(
             index_status = current_index_status;
         } else {
             let size = serde_json::to_vec(&item)?.len();
-            if bytes + size > output_budget {
+            if bytes + size + 256 > output_budget {
                 break;
             }
             bytes += size;
@@ -670,6 +670,7 @@ pub(super) fn batch(
     } else {
         engine.invoke_index.status()
     };
+    crate::analysis_coverage::attach_mcp_coverage("get_call_graph_batch", &mut result);
     ensure!(
         serde_json::to_vec(&result)?.len() <= output_budget,
         "Batch metadata exceeds max_output_bytes; increase the explicit budget"

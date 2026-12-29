@@ -939,7 +939,11 @@ impl App {
                 ui.label(format!("Requests served: {}", status.requests));
                 if !status.active.is_empty() { ui.label(format!("Current request: {}", status.active)); if ui.button("Cancel current request").clicked() { server.cancel_request(); } }
                 if !status.last_error.is_empty() { ui.colored_label(ui.visuals().error_fg_color, &status.last_error); }
-                if ui.button("Stop server").clicked() { self.mcp_server = None; }
+                if ui.button("Stop server").clicked()
+                    && let Some(server) = self.mcp_server.take()
+                {
+                    server.set_stop_reason(rdx::mcp::StopReason::ClosedProject);
+                }
                 ctx.request_repaint_after(std::time::Duration::from_millis(300));
             } else {
                 ui.label("Status: Stopped");
@@ -1062,7 +1066,9 @@ impl App {
         self.plugin_analysis_id = None;
         self.plugin_page = 0;
         self.plugin_results = Default::default();
-        self.mcp_server = None;
+        if let Some(server) = self.mcp_server.take() {
+            server.set_stop_reason(rdx::mcp::StopReason::ProjectReplaced);
+        }
         self.source_policies.clear();
         if let Some(cancel) = self.source_cancel.take() {
             cancel.store(true, Ordering::Relaxed);

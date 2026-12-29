@@ -301,10 +301,27 @@ fn raw_body(out: &mut Listing, code: &DexCode) -> Result<()> {
     let mut pc = 0;
     while pc < code.instructions.len() {
         let Ok((width, payload)) = instruction_width(&code.instructions, pc) else {
-            return raw_data(out, pc, code.instructions.len() - pc);
+            let remaining = code.instructions.len() - pc;
+            return raw_data_labeled(
+                out,
+                pc,
+                remaining,
+                &format!("    # malformed/unsupported raw data ({remaining} code units)"),
+            );
         };
         if payload {
-            raw_data(out, pc, width)?;
+            let kind = match code.instructions[pc] {
+                0x0100 => "packed-switch payload",
+                0x0200 => "sparse-switch payload",
+                0x0300 => "array-data payload",
+                _ => "payload",
+            };
+            raw_data_labeled(
+                out,
+                pc,
+                width,
+                &format!("    # {kind} (raw, {width} code units)"),
+            )?;
         } else {
             let word = code.instructions[pc];
             out.row(
@@ -319,11 +336,24 @@ fn raw_body(out: &mut Listing, code: &DexCode) -> Result<()> {
     Ok(())
 }
 
-fn raw_data(out: &mut Listing, pc: usize, width: usize) -> Result<()> {
+fn raw_data_labeled(out: &mut Listing, pc: usize, width: usize, label: &str) -> Result<()> {
     for offset in (0..width).step_by(5) {
-        out.row("    # data", pc + offset, (width - offset).min(5), false)?;
+        let text = if offset == 0 {
+            label
+        } else {
+            "    # data (cont.)"
+        };
+        out.row(text, pc + offset, (width - offset).min(5), false)?;
     }
     Ok(())
+}
+
+fn signed_delta(delta: i32) -> String {
+    if delta >= 0 {
+        format!("+0x{:04x}", delta as u32)
+    } else {
+        format!("-0x{:04x}", delta.unsigned_abs())
+    }
 }
 
 fn body(out: &mut Listing, symbols: &Symbols, code: &DexCode, cancel: &AtomicBool) -> Result<()> {
@@ -346,22 +376,69 @@ fn body(out: &mut Listing, symbols: &Symbols, code: &DexCode, cancel: &AtomicBoo
                     switches.insert(target, insn.pc).is_none(),
                     "Shared switch payload"
                 );
-                for (_, target) in cases(words, target, insn.pc) {
+                for (_, target, _) in cases(words, target, insn.pc) {
                     labels.insert(target);
                 }
             }
         }
     }
-    for region in &code.try_regions {
-        labels.extend([region.start as usize, region.end as usize]);
-        labels.extend(region.catches.iter().map(|(_, pc)| *pc as usize));
+    let mut try_starts: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    let mut try_ends: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    let mut catch_entries: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for (idx, region) in code.try_regions.iter().enumerate() {
+        let start = region.start as usize;
+        let end = region.end as usize;
+        labels.extend([start, end]);
+        let mut handler_preview = Vec::new();
+        for (h_idx, (ty, handler)) in region.catches.iter().enumerate() {
+            let h_pc = *handler as usize;
+            labels.insert(h_pc);
+            let kind = ty
+                .as_ref()
+                .map_or_else(|| "catchall".into(), |ty| format!("catch {ty}"));
+            if h_idx < 4 {
+                handler_preview.push(format!("{kind} -> :loc_{h_pc:04x}"));
+            }
+            catch_entries.entry(h_pc).or_default().push(format!(
+                "    # {kind} [try#{idx}] for :loc_{start:04x}..:loc_{end:04x}"
+            ));
+        }
+        if region.catches.len() > 4 {
+            handler_preview.push(format!("+{} more", region.catches.len() - 4));
+        }
+        let summary = if handler_preview.is_empty() {
+            "no handlers".into()
+        } else {
+            handler_preview.join(", ")
+        };
+        try_starts.entry(start).or_default().push(format!(
+            "    # try#{idx} {{:loc_{start:04x} .. :loc_{end:04x}}} -> {summary}"
+        ));
+        try_ends.entry(end).or_default().push(format!(
+            "    # end try#{idx} {{:loc_{start:04x} .. :loc_{end:04x}}}"
+        ));
     }
     let mut iter = decoded.instructions.iter().peekable();
     let mut pc = 0;
     while pc < words.len() {
         ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
+        if let Some(ends) = try_ends.remove(&pc) {
+            for line in ends {
+                out.push(&line)?;
+            }
+        }
         if labels.remove(&pc) {
             out.push(&format!("    :loc_{pc:04x}"))?;
+        }
+        if let Some(catches) = catch_entries.remove(&pc) {
+            for line in catches {
+                out.push(&line)?;
+            }
+        }
+        if let Some(starts) = try_starts.remove(&pc) {
+            for line in starts {
+                out.push(&line)?;
+            }
         }
         if let Some(insn) = iter.next_if(|i| i.pc == pc) {
             let text = instruction(symbols, insn, &words[pc..pc + insn.width])?;
@@ -374,19 +451,30 @@ fn body(out: &mut Listing, symbols: &Symbols, code: &DexCode, cancel: &AtomicBoo
             pc += width;
         }
     }
+    if let Some(ends) = try_ends.remove(&pc) {
+        for line in ends {
+            out.push(&line)?;
+        }
+    }
     if labels.remove(&pc) {
         out.push(&format!("    :loc_{pc:04x}"))?;
     }
     ensure!(labels.is_empty(), "Label outside instruction boundaries");
-    for region in &code.try_regions {
-        for (ty, handler) in region.catches.iter() {
-            let directive = ty
-                .as_ref()
-                .map_or_else(|| ".catchall".into(), |ty| format!(".catch {ty}"));
-            out.push(&format!(
-                "    {directive} {{:loc_{:04x} .. :loc_{:04x}}} :loc_{handler:04x}",
-                region.start, region.end
-            ))?;
+    if !code.try_regions.is_empty() {
+        out.push(&format!(
+            "    # Exception handlers ({} try range(s))",
+            code.try_regions.len()
+        ))?;
+        for (idx, region) in code.try_regions.iter().enumerate() {
+            for (ty, handler) in region.catches.iter() {
+                let directive = ty
+                    .as_ref()
+                    .map_or_else(|| ".catchall".into(), |ty| format!(".catch {ty}"));
+                out.push(&format!(
+                    "    {directive} {{:loc_{:04x} .. :loc_{:04x}}} :loc_{handler:04x}  # try#{idx}",
+                    region.start, region.end
+                ))?;
+            }
         }
     }
     Ok(())
@@ -428,27 +516,25 @@ fn int(w: &[u16], at: usize) -> i32 {
     (u32::from(w[at]) | (u32::from(w[at + 1]) << 16)) as i32
 }
 /// DecodedMethod checked payload bounds, signed targets, and instruction boundaries.
-fn cases(words: &[u16], pc: usize, base: usize) -> impl Iterator<Item = (i32, usize)> + '_ {
+fn cases(words: &[u16], pc: usize, base: usize) -> impl Iterator<Item = (i32, usize, i32)> + '_ {
     let count = usize::from(words[pc + 1]);
     let packed = words[pc] == 0x0100;
     let targets = pc + if packed { 4 } else { 2 + count * 2 };
     (0..count).map(move |i| {
         let key = if packed {
-            int(words, pc + 2) + i as i32
+            int(words, pc + 2).wrapping_add(i as i32)
         } else {
             int(words, pc + 2 + i * 2)
         };
-        (
-            key,
-            (base as i64 + i64::from(int(words, targets + 2 * i))) as usize,
-        )
+        let delta = int(words, targets + 2 * i);
+        (key, (base as i64 + i64::from(delta)) as usize, delta)
     })
 }
 fn payload_lines(
     out: &mut Listing,
     w: &[u16],
     pc: usize,
-    width: usize,
+    _width: usize,
     base: Option<usize>,
 ) -> Result<()> {
     let packed = w[pc] == 0x0100;
@@ -479,37 +565,231 @@ fn payload_lines(
         out.push("    .end array-data")?;
     } else {
         let base = base.context("Unreferenced switch payload")?;
+        let count = usize::from(w[pc + 1]);
         if packed {
-            out.row(
-                &format!("    .packed-switch {}", int(w, pc + 2)),
-                pc,
-                4,
-                false,
-            )?;
-        } else {
-            out.row("    .sparse-switch", pc, 2, false)?;
-        }
-        for (i, (key, target)) in cases(w, pc, base).enumerate() {
-            if packed {
+            let first = int(w, pc + 2);
+            let header = if count == 0 {
+                format!("    .packed-switch {first}  # 0 cases, switch @{base:04x}")
+            } else {
+                let last = first.wrapping_add((count - 1) as i32);
+                format!(
+                    "    .packed-switch {first}  # cases {first}..={last} ({count}), switch @{base:04x}"
+                )
+            };
+            out.row(&header, pc, 4, false)?;
+            for (i, (key, target, delta)) in cases(w, pc, base).enumerate() {
                 out.row(
-                    &format!("        :loc_{target:04x}"),
+                    &format!(
+                        "        :loc_{target:04x}  # case {key} ({})",
+                        signed_delta(delta)
+                    ),
                     pc + 4 + 2 * i,
                     2,
                     false,
                 )?;
-            } else {
-                out.push(&format!("        {key} -> :loc_{target:04x}"))?;
             }
-        }
-        out.push(if packed {
-            "    .end packed-switch"
+            out.push("    .end packed-switch")?;
         } else {
-            "    .end sparse-switch"
-        })?;
-        // Sparse keys and deltas occupy two separate arrays in the DEX.
-        if !packed {
-            raw_data(out, pc + 2, width - 2)?;
+            let case_word = if count == 1 { "case" } else { "cases" };
+            out.row(
+                &format!("    .sparse-switch  # {count} {case_word}, switch @{base:04x}"),
+                pc,
+                2,
+                false,
+            )?;
+            let entries: Vec<_> = cases(w, pc, base).collect();
+            for (i, &(key, target, delta)) in entries.iter().enumerate() {
+                out.row(
+                    &format!(
+                        "        {key} -> :loc_{target:04x}  # key[{i}], {}",
+                        signed_delta(delta)
+                    ),
+                    pc + 2 + 2 * i,
+                    2,
+                    false,
+                )?;
+            }
+            out.push("    .end sparse-switch")?;
+            // Sparse targets follow the keys array in DEX; map each target word pair
+            // explicitly to preserve original offsets and bytes without unlabeled dumps.
+            let target_base = pc + 2 + 2 * count;
+            for (i, &(key, target, delta)) in entries.iter().enumerate() {
+                out.row(
+                    &format!(
+                        "    # sparse target[{i}] (case {key}) -> :loc_{target:04x} ({})",
+                        signed_delta(delta)
+                    ),
+                    target_base + 2 * i,
+                    2,
+                    false,
+                )?;
+            }
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native_dex::{DexCode, DexTryRegion};
+    use std::sync::Arc;
+
+    fn render_code(code: DexCode) -> (Listing, String) {
+        let project = ProjectSnapshot::open(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hello.dex"),
+        )
+        .unwrap();
+        let class = project.engine().dex_class("sample.Hello").unwrap();
+        let symbols = Symbols::new(&class.symbols, &project);
+        let mut out = Listing::default();
+        let cancel = AtomicBool::new(false);
+        if let Err(err) = body(&mut out, &symbols, &code, &cancel) {
+            out.rows.clear();
+            out.text.clear();
+            out.warnings.push(err.to_string());
+            out.push(&format!("    # Smali unavailable — {err}"))
+                .unwrap();
+            raw_body(&mut out, &code).unwrap();
+        }
+        let text = out.text.clone();
+        (out, text)
+    }
+
+    #[test]
+    fn synthetic_packed_sparse_exceptions_and_malformed_payloads() {
+        // 1. Synthetic packed-switch + typed catch + catchall
+        // 0000: packed-switch v0, @0008 (delta=+8)
+        // 0003: return-void
+        // 0004: return-void (case 10)
+        // 0005: return-void (case 11)
+        // 0006: return-void (catch IOException)
+        // 0007: return-void (catchall)
+        // 0008: packed-switch-payload (size=2, first_key=10, deltas=+4, +5)
+        let packed = DexCode {
+            registers: 1,
+            ins: 1,
+            outs: 0,
+            tries: 1,
+            offset: 0,
+            instructions: vec![
+                0x002b, 8, 0,      // packed-switch v0, +8
+                0x000e, // return-void @0003
+                0x000e, // return-void @0004
+                0x000e, // return-void @0005
+                0x000e, // return-void @0006
+                0x000e, // return-void @0007
+                0x0100, 2, 10, 0, 4, 0, 5, 0, // payload @0008
+            ],
+            try_regions: vec![DexTryRegion {
+                start: 3,
+                end: 6,
+                catches: Arc::from([(Some(Arc::from("Ljava/io/IOException;")), 6), (None, 7)]),
+            }],
+        };
+        let (listing, text) = render_code(packed);
+        assert!(listing.warnings.is_empty(), "{text}");
+        assert!(
+            text.contains(".packed-switch 10  # cases 10..=11 (2), switch @0000"),
+            "{text}"
+        );
+        assert!(text.contains(":loc_0004  # case 10 (+0x0004)"), "{text}");
+        assert!(text.contains(":loc_0005  # case 11 (+0x0005)"), "{text}");
+        assert!(text.contains("# try#0 {:loc_0003 .. :loc_0006} -> catch Ljava/io/IOException; -> :loc_0006, catchall -> :loc_0007"), "{text}");
+        assert!(
+            text.contains("# end try#0 {:loc_0003 .. :loc_0006}"),
+            "{text}"
+        );
+        assert!(
+            text.contains("# catch Ljava/io/IOException; [try#0] for :loc_0003..:loc_0006"),
+            "{text}"
+        );
+        assert!(
+            text.contains("# catchall [try#0] for :loc_0003..:loc_0006"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                ".catch Ljava/io/IOException; {:loc_0003 .. :loc_0006} :loc_0006  # try#0"
+            ),
+            "{text}"
+        );
+
+        // 2. Synthetic sparse-switch with negative and positive keys
+        // 0000: sparse-switch v0, @0006 (delta=+6)
+        // 0003: return-void
+        // 0004: return-void (key -5)
+        // 0005: return-void (key 42)
+        // 0006: sparse-switch-payload (size=2, keys=[-5, 42], deltas=[+4, +5])
+        let neg5 = (-5i32) as u32;
+        let sparse = DexCode {
+            registers: 1,
+            ins: 1,
+            outs: 0,
+            tries: 0,
+            offset: 0,
+            instructions: vec![
+                0x002c,
+                6,
+                0,      // sparse-switch v0, +6
+                0x000e, // @0003
+                0x000e, // @0004
+                0x000e, // @0005
+                0x0200,
+                2,
+                neg5 as u16,
+                (neg5 >> 16) as u16,
+                42,
+                0,
+                4,
+                0,
+                5,
+                0,
+            ],
+            try_regions: vec![],
+        };
+        let (listing, text) = render_code(sparse);
+        assert!(listing.warnings.is_empty(), "{text}");
+        assert!(
+            text.contains(".sparse-switch  # 2 cases, switch @0000"),
+            "{text}"
+        );
+        assert!(
+            text.contains("-5 -> :loc_0004  # key[0], +0x0004"),
+            "{text}"
+        );
+        assert!(
+            text.contains("42 -> :loc_0005  # key[1], +0x0005"),
+            "{text}"
+        );
+        assert!(
+            text.contains("# sparse target[0] (case -5) -> :loc_0004 (+0x0004)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("# sparse target[1] (case 42) -> :loc_0005 (+0x0005)"),
+            "{text}"
+        );
+
+        // 3. Synthetic malformed sparse-switch (non-increasing keys: [42, 10])
+        let malformed_sparse = DexCode {
+            registers: 1,
+            ins: 1,
+            outs: 0,
+            tries: 0,
+            offset: 0,
+            instructions: vec![
+                0x002c, 6, 0, // sparse-switch v0, +6
+                0x000e, 0x000e, 0x000e, 0x0200, 2, 42, 0, 10, 0, 4, 0, 5, 0,
+            ],
+            try_regions: vec![],
+        };
+        let (listing, text) = render_code(malformed_sparse);
+        assert!(!listing.warnings.is_empty());
+        assert!(text.contains("# Smali unavailable"), "{text}");
+        assert!(
+            text.contains("# sparse-switch payload (raw, 10 code units)"),
+            "{text}"
+        );
+    }
 }

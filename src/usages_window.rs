@@ -1,6 +1,7 @@
 //! Symbol-reference results in an independent native window.
 use crate::{search::SearchHit, usages::UsageMode};
 use eframe::egui;
+use rdx::analysis_coverage::CoverageStatus;
 use std::collections::VecDeque;
 
 #[derive(Default)]
@@ -18,6 +19,8 @@ pub struct UsagesWindow {
     pub keep_open: bool,
     selected_result: Option<usize>,
     cancel_requested: bool,
+    budget_limited: bool,
+    coverage: Option<CoverageStatus>,
     errors: Vec<String>,
     node_fraction: f32,
     preview_cache: VecDeque<((usize, bool), egui::text::LayoutJob)>,
@@ -34,6 +37,8 @@ impl Default for UsagesWindow {
             keep_open: true,
             selected_result: None,
             cancel_requested: false,
+            budget_limited: false,
+            coverage: None,
             errors: Vec::new(),
             node_fraction: 0.5,
             preview_cache: VecDeque::new(),
@@ -52,6 +57,8 @@ impl UsagesWindow {
         self.errors.clear();
         self.selected_result = None;
         self.cancel_requested = false;
+        self.budget_limited = false;
+        self.coverage = None;
     }
     pub fn begin_subclasses(&mut self, label: String) {
         self.begin(label);
@@ -70,9 +77,12 @@ impl UsagesWindow {
     }
     pub fn append(&mut self, hits: Vec<SearchHit>) {
         let remaining = 1000_usize.saturating_sub(self.results.len());
-        if hits.len() > remaining && self.errors.len() < 8 {
-            self.errors
-                .push("Results limited to 1,000 entries; coverage is partial.".into());
+        if hits.len() > remaining {
+            self.budget_limited = true;
+            if self.errors.len() < 8 {
+                self.errors
+                    .push("Results limited to 1,000 entries; coverage is partial.".into());
+            }
         }
         self.results.extend(hits.into_iter().take(remaining));
         self.status = format!("{} {} found", self.results.len(), self.mode.noun());
@@ -80,16 +90,35 @@ impl UsagesWindow {
     pub fn finish(&mut self, status: String, errors: Vec<String>) {
         self.running = false;
         self.cancel_requested = false;
-        self.status = status;
         self.errors.extend(
             errors
                 .into_iter()
                 .take(8_usize.saturating_sub(self.errors.len())),
         );
+        let lower = status.to_ascii_lowercase();
+        let cov = if lower.contains("failed") {
+            CoverageStatus::Failed
+        } else if lower.contains("cancelled") || lower.contains("stopped") {
+            CoverageStatus::Cancelled
+        } else if lower.contains("unsupported") {
+            CoverageStatus::Unsupported
+        } else if self.budget_limited || lower.contains("limit") {
+            CoverageStatus::BudgetLimited
+        } else if !self.errors.is_empty() || lower.contains("partial") {
+            CoverageStatus::Partial
+        } else {
+            CoverageStatus::Complete
+        };
+        self.coverage = Some(cov);
+        self.status = status;
     }
     pub fn error(&mut self, error: String) {
         let action = self.mode.title();
         self.finish(format!("{action} failed: {error}"), vec![error]);
+    }
+    #[cfg(test)]
+    pub fn coverage_status(&self) -> Option<CoverageStatus> {
+        self.coverage
     }
     pub fn viewport_id() -> egui::ViewportId {
         egui::ViewportId::from_hash_of("rdx_find_usages")
@@ -142,9 +171,18 @@ impl UsagesWindow {
             if matches!(self.mode, UsageMode::Callers | UsageMode::Callees) {
                 ui.weak("DEX call sites · virtual/interface targets are declared targets. Reflection and invoke-custom targets are not resolved.");
             }
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if self.running {
                     ui.spinner();
+                } else if let Some(cov) = self.coverage
+                    && !cov.is_complete()
+                {
+                    let color = if cov == CoverageStatus::Failed {
+                        ui.visuals().error_fg_color
+                    } else {
+                        ui.visuals().warn_fg_color
+                    };
+                    ui.colored_label(color, format!("[{}]", cov.gui_label()));
                 }
                 ui.label(if self.cancel_requested {
                     "Cancelling — waiting for the current document…"
@@ -152,6 +190,18 @@ impl UsagesWindow {
                     &self.status
                 });
             });
+            if !self.running
+                && self.results.is_empty()
+                && let Some(cov) = self.coverage
+                && !cov.is_complete()
+            {
+                let color = if cov == CoverageStatus::Failed {
+                    ui.visuals().error_fg_color
+                } else {
+                    ui.visuals().warn_fg_color
+                };
+                ui.colored_label(color, cov.empty_result_message(self.mode.noun()));
+            }
             if !self.errors.is_empty() {
                 egui::CollapsingHeader::new("Partial results / errors").show(ui, |ui| {
                     egui::ScrollArea::vertical()
@@ -504,5 +554,46 @@ mod tests {
         window.begin_subclasses("Parent".into());
         assert!(window.mode == UsageMode::Subclasses && window.running);
         assert!(window.status.contains("direct subclasses"));
+    }
+
+    #[test]
+    fn usages_window_distinguishes_complete_partial_budget_cancelled_and_failed_coverage() {
+        let mut window = UsagesWindow {
+            visible: true,
+            ..Default::default()
+        };
+
+        window.begin("demo.Target".into());
+        window.finish("0 references found".into(), vec![]);
+        assert_eq!(window.coverage_status(), Some(CoverageStatus::Complete));
+
+        window.begin("demo.Target".into());
+        window.finish(
+            "0 references found".into(),
+            vec!["skipped 2 classes".into()],
+        );
+        assert_eq!(window.coverage_status(), Some(CoverageStatus::Partial));
+
+        window.begin("demo.Target".into());
+        window.finish("Results search stopped — partial results".into(), vec![]);
+        assert_eq!(window.coverage_status(), Some(CoverageStatus::Cancelled));
+        let ctx = egui::Context::default();
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            window.show_contents(ctx);
+        });
+        let text: String = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("absence is not established"), "{text}");
+
+        window.begin("demo.Target".into());
+        window.error("index failed".into());
+        assert_eq!(window.coverage_status(), Some(CoverageStatus::Failed));
     }
 }

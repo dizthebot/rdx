@@ -128,17 +128,60 @@ impl ResultsWindow {
                 ctx.request_repaint_after_for(std::time::Duration::from_millis(200),egui::ViewportId::ROOT);
                 return;
             }
-            if page["status"]=="cancelled" {ui.heading("Analysis cancelled");return;}
-            if let Some(error)=page["error"].as_str() {ui.heading("Analysis could not finish");ui.label(error);return;}
+            if page["status"]=="cancelled" {
+                ui.heading("Analysis cancelled");
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    rdx::analysis_coverage::CoverageStatus::Cancelled
+                        .empty_result_message("this plugin analysis"),
+                );
+                return;
+            }
+            if let Some(error)=page["error"].as_str() {
+                ui.heading("Analysis could not finish");
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    rdx::analysis_coverage::CoverageStatus::Failed
+                        .empty_result_message("this plugin analysis"),
+                );
+                ui.label(error);
+                return;
+            }
             let Some(result)=page.get("result") else {ui.label("Select an analysis from the Plugins window.");return;};
+            let (cov_status, _, cov_reason) = rdx::analysis_coverage::classify_plugin_page(page);
             ui.heading(result["title"].as_str().unwrap_or("Analysis results"));
+            if !cov_status.is_complete() {
+                let color = if cov_status == rdx::analysis_coverage::CoverageStatus::Failed {
+                    ui.visuals().error_fg_color
+                } else {
+                    ui.visuals().warn_fg_color
+                };
+                let detail = cov_reason
+                    .as_deref()
+                    .unwrap_or("coverage is incomplete; see Scan details");
+                ui.colored_label(color, format!("[{}] {detail}", cov_status.gui_label()));
+            }
             if let Some(summary)=result["summary"].as_str() {ui.label(summary);}
             if let Some(note)=result["human_note"].as_str() {ui.weak(note);}
             if let Some(note)=result["scan_note"].as_str() {ui.label(note);}
             ui.separator();
             egui::ScrollArea::vertical().id_salt("plugin_human_results").auto_shrink([false,false]).show(ui,|ui| {
                 if let Some(items)=result["items"].as_array() {
-                    if items.is_empty() {ui.label("No matching references were found in the inspected scope. See Scan details for coverage.");}
+                    if items.is_empty() {
+                        if cov_status.is_complete() {
+                            ui.label("No matching references were found in the inspected scope. See Scan details for coverage.");
+                        } else {
+                            let color = if cov_status == rdx::analysis_coverage::CoverageStatus::Failed {
+                                ui.visuals().error_fg_color
+                            } else {
+                                ui.visuals().warn_fg_color
+                            };
+                            ui.colored_label(
+                                color,
+                                cov_status.empty_result_message("the inspected scope"),
+                            );
+                        }
+                    }
                     let columns=result["table"]["columns"].as_array().filter(|_|result["presentation"]=="rdx.metadata_table.v1").filter(|columns| !columns.is_empty() && columns.len()<=8 && columns.iter().all(Value::is_string));
                     if let Some(columns)=columns {
                         egui::ScrollArea::both().id_salt("metadata_plugin_table").max_height((ui.available_height()*0.55).max(120.0)).show(ui,|ui| {
@@ -585,5 +628,72 @@ mod tests {
         let (_, out) = render(&mut window, 0.85, vec![]);
         let (actions, _) = click(&mut window, position(&out, "Cancel export"), 0.9);
         assert!(actions.cancel_export);
+    }
+
+    #[test]
+    fn plugin_results_window_warns_on_incomplete_budget_limited_cancelled_and_failed_empty_results()
+    {
+        let collect = |page: serde_json::Value| -> String {
+            let ctx = egui::Context::default();
+            let mut window = ResultsWindow {
+                visible: true,
+                ..Default::default()
+            };
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                window.contents(ctx, &page);
+            });
+            fn gather(shape: &egui::epaint::Shape, out: &mut String) {
+                match shape {
+                    egui::epaint::Shape::Text(t) => {
+                        out.push_str(t.galley.text());
+                        out.push('\n');
+                    }
+                    egui::epaint::Shape::Vec(v) => {
+                        for s in v {
+                            gather(s, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut text = String::new();
+            for s in output.shapes {
+                gather(&s.shape, &mut text);
+            }
+            text
+        };
+
+        let partial = collect(serde_json::json!({
+            "status": "complete",
+            "offset": 0,
+            "result": {
+                "title": "Demo Plugin",
+                "items": [],
+                "coverage": { "status": "partial", "diagnostics": [{"error": "skipped"}] }
+            }
+        }));
+        assert!(partial.contains("[Partial coverage]"), "{partial}");
+        assert!(partial.contains("absence is not established"), "{partial}");
+
+        let budget = collect(serde_json::json!({
+            "status": "complete",
+            "offset": 0,
+            "result": {
+                "title": "Demo Plugin",
+                "items": [],
+                "coverage": { "budget_exhausted": true }
+            }
+        }));
+        assert!(budget.contains("[Budget-limited]"), "{budget}");
+        assert!(budget.contains("absence is not established"), "{budget}");
+
+        let cancelled = collect(serde_json::json!({"status": "cancelled"}));
+        assert!(
+            cancelled.contains("absence is not established"),
+            "{cancelled}"
+        );
+
+        let failed = collect(serde_json::json!({"status": "failed", "error": "boom"}));
+        assert!(failed.contains("absence is not established"), "{failed}");
     }
 }

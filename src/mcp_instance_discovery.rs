@@ -190,6 +190,9 @@ impl<'a> Scan<'a> {
             Relation::Related => "unfiltered",
         }});
         record["instance_mode"] = json!(entry.instance_mode);
+        if status == "instance_unreachable" {
+            record["availability_status"] = json!("unreachable_instance");
+        }
         if self.full_diagnostics {
             record["checked_at_unix_ms"] = json!(unix_ms());
             record["last_seen_unix_ms"] = json!(error.is_none().then(unix_ms));
@@ -562,7 +565,7 @@ mod tests {
                 assert_eq!(result["diagnostic_counts"]["suppressed_unrelated"], 1);
                 assert_eq!(
                     result["diagnostics"],
-                    json!([{"instance_id":"instance-01","identity":"unknown","instance_mode":"unknown","status":"instance_unreachable"}])
+                    json!([{"availability_status":"unreachable_instance","instance_id":"instance-01","identity":"unknown","instance_mode":"unknown","status":"instance_unreachable"}])
                 );
             }
         }

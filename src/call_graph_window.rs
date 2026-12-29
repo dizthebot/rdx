@@ -500,6 +500,21 @@ impl CallGraphWindow {
             }
             let coverage = &graph.coverage;
             let warn = ui.visuals().warn_fg_color;
+            let cov_status = if coverage.unresolved_root {
+                rdx::analysis_coverage::CoverageStatus::Unsupported
+            } else if coverage.limit_reached || coverage.budget_skips > 0 {
+                rdx::analysis_coverage::CoverageStatus::BudgetLimited
+            } else if coverage.undecodable_methods > 0
+                || coverage.skipped_methods > 0
+                || coverage.depth_boundary
+            {
+                rdx::analysis_coverage::CoverageStatus::Partial
+            } else {
+                rdx::analysis_coverage::CoverageStatus::Complete
+            };
+            if graph.edges.is_empty() && !cov_status.is_complete() {
+                ui.colored_label(warn, cov_status.empty_result_message("this call graph"));
+            }
             if coverage.unresolved_root {
                 ui.colored_label(warn, "The selected declaration could not be resolved. Counts cover known references only.");
             }

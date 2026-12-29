@@ -1,4 +1,5 @@
 pub mod alternate_source;
+pub mod analysis_coverage;
 mod annotation_usage;
 mod annotation_values;
 pub mod apk;

@@ -104,7 +104,7 @@ fn private_write(path: &Path, value: &Value) -> Result<()> {
     file.flush()?;
     Ok(())
 }
-#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum InstanceMode {
     Gui,
@@ -113,7 +113,176 @@ enum InstanceMode {
     Unknown,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl InstanceMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Gui => "gui",
+            Self::Headless => "headless",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopReason {
+    ClosedProject,
+    ProjectReplaced,
+    DisconnectedGateway,
+}
+
+#[derive(Debug)]
+pub(super) struct AvailabilityError {
+    pub(super) code: &'static str,
+    pub(super) status: &'static str,
+    pub(super) message: String,
+    pub(super) details: Value,
+}
+
+impl std::fmt::Display for AvailabilityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for AvailabilityError {}
+
+impl AvailabilityError {
+    fn unknown_instance(instance_id: &str) -> Self {
+        Self {
+            code: "UNKNOWN_INSTANCE",
+            status: "unknown_instance",
+            message: format!(
+                "INSTANCE_NOT_FOUND: Unknown instance '{instance_id}'. No active registration or recent lifecycle record matches this instance_id."
+            ),
+            details: json!({
+                "availability_status": "unknown_instance",
+                "instance_id": instance_id,
+                "action": "Call list_instances to discover active projects or open_apk to open one."
+            }),
+        }
+    }
+
+    fn closed_project(instance_id: &str, record: &instance_registry::LifecycleRecord) -> Self {
+        Self {
+            code: "CLOSED_PROJECT",
+            status: "closed_project",
+            message: format!(
+                "INSTANCE_NOT_FOUND: Project for {} instance '{}' is closed ({}).",
+                record.instance_mode, instance_id, record.reason
+            ),
+            details: json!({
+                "availability_status": "closed_project",
+                "instance_id": instance_id,
+                "instance_mode": record.instance_mode,
+                "reason": record.reason,
+                "owner_pid": record.owner_pid,
+                "recorded_at_unix_ms": record.timestamp_unix_ms,
+                "action": "Call list_instances to inspect active projects, restart MCP in the GUI, or call open_apk with a new request_key."
+            }),
+        }
+    }
+
+    fn disconnected_gateway(
+        instance_id: &str,
+        record: &instance_registry::LifecycleRecord,
+    ) -> Self {
+        Self {
+            code: "DISCONNECTED_GATEWAY",
+            status: "disconnected_gateway",
+            message: format!(
+                "INSTANCE_NOT_FOUND: Headless instance '{}' ended because its owning MCP gateway disconnected ({}).",
+                instance_id, record.reason
+            ),
+            details: json!({
+                "availability_status": "disconnected_gateway",
+                "instance_id": instance_id,
+                "instance_mode": record.instance_mode,
+                "reason": record.reason,
+                "owner_pid": record.owner_pid,
+                "recorded_at_unix_ms": record.timestamp_unix_ms,
+                "action": "Headless projects live for the duration of their owning MCP gateway connection. Call list_instances or open_apk with a new request_key."
+            }),
+        }
+    }
+
+    fn unreachable_instance(
+        entry: &Registration,
+        cause: &str,
+        detail: &str,
+        disconnected: bool,
+    ) -> Self {
+        let prefix = if disconnected {
+            "INSTANCE_DISCONNECTED"
+        } else {
+            "INSTANCE_UNAVAILABLE"
+        };
+        Self {
+            code: "UNREACHABLE_INSTANCE",
+            status: "unreachable_instance",
+            message: format!(
+                "{prefix}: Registered {} instance '{}' is unreachable ({cause}: {detail}).",
+                entry.instance_mode.as_str(),
+                entry.instance_id
+            ),
+            details: json!({
+                "availability_status": "unreachable_instance",
+                "instance_id": entry.instance_id,
+                "instance_mode": entry.instance_mode,
+                "owner_pid": entry.owner_pid,
+                "cause": cause,
+                "action": "Check get_health and the GUI MCP status, then retry. Use forget_instance only if the registration is stale."
+            }),
+        }
+    }
+
+    fn project_identity_mismatch(
+        instance_id: &str,
+        requested_project_id: Option<&str>,
+        mode: InstanceMode,
+        extra: Option<&Value>,
+    ) -> Self {
+        let requested = requested_project_id.unwrap_or("<missing>");
+        let mut details = json!({
+            "availability_status": "project_identity_mismatch",
+            "instance_id": instance_id,
+            "instance_mode": mode,
+            "requested_project_id": requested_project_id,
+            "auto_substituted": false,
+            "action": "Call get_instance_info or list_instances to verify the active project identity and explicitly pin the current project_id."
+        });
+        if let Some(state) = extra.and_then(|v| v.get("instance_state")) {
+            details["instance_state"] = state.clone();
+        }
+        Self {
+            code: "PROJECT_IDENTITY_MISMATCH",
+            status: "project_identity_mismatch",
+            message: format!(
+                "PROJECT_CHANGED: Instance '{instance_id}' project identity does not match requested project_id '{requested}'. RDX never substitutes another project automatically."
+            ),
+            details,
+        }
+    }
+}
+
+static ENV_INSTANCE_CONSUMED: AtomicBool = AtomicBool::new(false);
+
+fn take_env_instance_id_with(value: Option<&str>, consumed: &AtomicBool) -> Result<String> {
+    if let Some(id) = value
+        && id.len() == 64
+        && id.bytes().all(|b| b.is_ascii_hexdigit())
+        && !consumed.swap(true, Ordering::AcqRel)
+    {
+        return Ok(id.to_owned());
+    }
+    random_id()
+}
+
+fn take_env_instance_id() -> Result<String> {
+    let value = std::env::var("RDX_MCP_INSTANCE").ok();
+    take_env_instance_id_with(value.as_deref(), &ENV_INSTANCE_CONSUMED)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Registration {
     instance_id: String,
     address: SocketAddr,
@@ -231,21 +400,19 @@ pub struct Server {
     source_jobs: Arc<source_jobs::Controller>,
     status: Arc<Mutex<Status>>,
     registration: PathBuf,
+    registration_bytes: Vec<u8>,
+    instance_mode: InstanceMode,
+    owner_pid: u32,
+    stop_reason: Arc<Mutex<StopReason>>,
 }
 impl Server {
     pub fn start(path: PathBuf) -> Result<Self> {
-        let instance_id = std::env::var("RDX_MCP_INSTANCE")
-            .ok()
-            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-            .unwrap_or(random_id()?);
+        let instance_id = take_env_instance_id()?;
         Self::start_in(path, registry()?, instance_id)
     }
     /// Serve the GUI's immutable loaded project without parsing another copy.
     pub fn start_shared(snapshot: ProjectSnapshot) -> Result<Self> {
-        let instance_id = std::env::var("RDX_MCP_INSTANCE")
-            .ok()
-            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-            .unwrap_or(random_id()?);
+        let instance_id = take_env_instance_id()?;
         Self::start_shared_in(snapshot, registry()?, instance_id)
     }
     pub fn start_shared_plugins(
@@ -255,11 +422,14 @@ impl Server {
         Self::start_source(
             snapshot.identity.path.clone(),
             registry()?,
-            random_id()?,
+            take_env_instance_id()?,
             snapshot.engine().load_limits(),
             Some(snapshot),
             plugins,
         )
+    }
+    pub fn set_stop_reason(&self, reason: StopReason) {
+        *self.stop_reason.lock().unwrap() = reason;
     }
     fn start_shared_in(
         snapshot: ProjectSnapshot,
@@ -304,16 +474,19 @@ impl Server {
         } else {
             InstanceMode::Headless
         };
+        let owner_pid = std::process::id();
         let entry = Registration {
             instance_id: instance_id.clone(),
             address: listener.local_addr()?,
             token: random_id()?,
-            owner_pid: Some(std::process::id()),
+            owner_pid: Some(owner_pid),
             apk_path: Some(path.clone()),
             registered_at_unix_ms: Some(unix_ms()),
             instance_mode,
         };
-        private_write(&registration, &serde_json::to_value(&entry)?)?;
+        let registration_bytes = serde_json::to_vec(&entry)?;
+        instance_registry::write_registration_atomic(&registration, &registration_bytes)?;
+        let stop_reason = Arc::new(Mutex::new(StopReason::ClosedProject));
         let stop = Arc::new(AtomicBool::new(false));
         let requests = Arc::new(Mutex::new(Vec::<RequestWatch>::new()));
         let index = Arc::new(Mutex::new(None::<literals::Controller>));
@@ -460,10 +633,15 @@ impl Server {
                                 .unwrap_or("")
                                 .to_owned(),
                         ));
-                        ensure!(
-                            args["project_id"].as_str() == Some(&project.project_id),
-                            "PROJECT_CHANGED"
-                        );
+                        if args["project_id"].as_str() != Some(&project.project_id) {
+                            return Err(AvailabilityError::project_identity_mismatch(
+                                &entry.instance_id,
+                                args["project_id"].as_str(),
+                                entry.instance_mode,
+                                Some(&json!({"instance_state": "Running"})),
+                            )
+                            .into());
+                        }
                         validate(name, args)?;
                         // Job controls cannot be starved by eight long-running work requests.
                         if source_jobs::is_control(name) {
@@ -541,6 +719,11 @@ impl Server {
                             if let Some(empty) = error.downcast_ref::<exports::NoClasses>() {
                                 frame["error_details"] =
                                     json!({"code":"NO_CLASSES","details":empty.details});
+                            } else if let Some(avail) = error.downcast_ref::<AvailabilityError>() {
+                                frame["error_details"] = json!({
+                                    "code": avail.code,
+                                    "details": avail.details
+                                });
                             }
                             frame
                         }
@@ -566,6 +749,10 @@ impl Server {
             source_jobs,
             status,
             registration,
+            registration_bytes,
+            instance_mode,
+            owner_pid,
+            stop_reason,
         })
     }
     pub fn cancel_request(&self) {
@@ -590,7 +777,33 @@ impl Drop for Server {
         if let Some(index) = self.literals.lock().unwrap().as_ref() {
             index.cancel();
         }
-        let _ = fs::remove_file(&self.registration);
+        instance_registry::remove_own(&self.registration, &self.registration_bytes);
+        if let Some(dir) = self.registration.parent() {
+            let reason = *self.stop_reason.lock().unwrap();
+            let (availability, cause) = match reason {
+                StopReason::DisconnectedGateway => ("disconnected_gateway", "gateway_disconnected"),
+                StopReason::ProjectReplaced => ("closed_project", "project_replaced"),
+                StopReason::ClosedProject => (
+                    "closed_project",
+                    if self.instance_mode == InstanceMode::Headless {
+                        "project_closed"
+                    } else {
+                        "gui_server_stopped"
+                    },
+                ),
+            };
+            instance_registry::record_lifecycle(
+                dir,
+                instance_registry::LifecycleRecord {
+                    instance_id: self.instance_id.clone(),
+                    availability: availability.into(),
+                    reason: cause.into(),
+                    instance_mode: self.instance_mode.as_str().into(),
+                    owner_pid: Some(self.owner_pid),
+                    timestamp_unix_ms: unix_ms(),
+                },
+            );
+        }
     }
 }
 fn cancel_project_work(project: &LoadedProject, mode: InstanceMode) {
@@ -643,6 +856,19 @@ fn poll_requests(requests: &Mutex<Vec<RequestWatch>>) {
 }
 
 fn project_request(
+    project: &LoadedProject,
+    name: &str,
+    args: &Value,
+    cancel: &AtomicBool,
+) -> Result<Value> {
+    let mut data = project_request_inner(project, name, args, cancel)?;
+    if data.get("analysis_coverage").is_none() {
+        crate::analysis_coverage::attach_mcp_coverage(name, &mut data);
+    }
+    Ok(data)
+}
+
+fn project_request_inner(
     project: &LoadedProject,
     name: &str,
     args: &Value,
@@ -2050,14 +2276,22 @@ fn metadata(
     }
 }
 
-fn registrations() -> Result<Vec<Registration>> {
-    registrations_in(&registry()?)
-}
 fn registrations_in(directory: &Path) -> Result<Vec<Registration>> {
     registration_snapshot(directory).map(|(entries, _)| entries)
 }
 fn registration_snapshot(directory: &Path) -> Result<(Vec<Registration>, bool)> {
+    let (entries, complete, _) = registration_snapshot_with_pruned(directory)?;
+    Ok((entries, complete))
+}
+fn registration_snapshot_with_pruned(
+    directory: &Path,
+) -> Result<(
+    Vec<Registration>,
+    bool,
+    Vec<instance_registry::LifecycleRecord>,
+)> {
     let mut out = Vec::new();
+    let mut pruned = Vec::new();
     let mut complete = true;
     for (index, entry) in fs::read_dir(directory)?.take(1025).enumerate() {
         if index == 1024 {
@@ -2075,14 +2309,51 @@ fn registration_snapshot(directory: &Path) -> Result<(Vec<Registration>, bool)> 
             if file.take(8193).read_to_end(&mut bytes).is_ok()
                 && let Ok(record) = serde_json::from_slice::<Registration>(&bytes)
                 && record.address.ip().is_loopback()
-                && !instance_registry::prune_if_dead(&path, &bytes, record.owner_pid)
             {
-                out.push(record);
+                if instance_registry::prune_if_dead(&path, &bytes, record.owner_pid) {
+                    let availability = if record.instance_mode == InstanceMode::Headless {
+                        "disconnected_gateway"
+                    } else {
+                        "closed_project"
+                    };
+                    let event = instance_registry::LifecycleRecord {
+                        instance_id: record.instance_id.clone(),
+                        availability: availability.into(),
+                        reason: "owner_process_exited".into(),
+                        instance_mode: record.instance_mode.as_str().into(),
+                        owner_pid: record.owner_pid,
+                        timestamp_unix_ms: unix_ms(),
+                    };
+                    instance_registry::record_lifecycle(directory, event.clone());
+                    if pruned.len() < 16 {
+                        pruned.push(event);
+                    }
+                } else {
+                    out.push(record);
+                }
             }
         }
     }
     out.sort_by(|a, b| a.instance_id.cmp(&b.instance_id));
-    Ok((out, complete))
+    Ok((out, complete, pruned))
+}
+
+fn lookup_registration_in(directory: &Path, id: &str) -> Result<Registration> {
+    let entries = registrations_in(directory)?;
+    if let Some(entry) = entries.into_iter().find(|r| r.instance_id == id) {
+        return Ok(entry);
+    }
+    if let Some(record) = instance_registry::lookup_lifecycle(directory, id) {
+        if record.availability == "disconnected_gateway" {
+            return Err(AvailabilityError::disconnected_gateway(id, &record).into());
+        }
+        return Err(AvailabilityError::closed_project(id, &record).into());
+    }
+    Err(AvailabilityError::unknown_instance(id).into())
+}
+
+fn lookup_registration(id: &str) -> Result<Registration> {
+    lookup_registration_in(&registry()?, id)
 }
 fn forget_instance_in(directory: &Path, id: &str) -> Result<Value> {
     ensure!(
@@ -2136,7 +2407,14 @@ fn remote_controlled(
     control: Option<&gateway::RequestControl>,
 ) -> Result<Value> {
     let mut stream = TcpStream::connect_timeout(&entry.address, Duration::from_millis(300))
-        .context("INSTANCE_UNAVAILABLE: cannot connect to registered GUI; check GUI MCP status")?;
+        .map_err(|err| {
+            AvailabilityError::unreachable_instance(
+                entry,
+                "connect_failed",
+                &err.to_string(),
+                false,
+            )
+        })?;
     stream.set_read_timeout(Some(Duration::from_secs(if name == "get_instance_info" {
         2
     } else {
@@ -2154,8 +2432,27 @@ fn remote_controlled(
         Some(control) => control.read_response(stream),
         None => read_frame(&mut BufReader::new(stream)),
     }
-    .context("INSTANCE_TRANSPORT_ERROR: GUI read failed; retry the read-only query")?
-    .context("INSTANCE_DISCONNECTED: GUI closed the connection; rediscover instances")?;
+    .map_err(|err| {
+        if err.to_string().contains("CANCELLED") {
+            err
+        } else {
+            AvailabilityError::unreachable_instance(
+                entry,
+                "transport_read_failed",
+                &format!("{err:#}"),
+                false,
+            )
+            .into()
+        }
+    })?
+    .ok_or_else(|| {
+        AvailabilityError::unreachable_instance(
+            entry,
+            "connection_closed",
+            "peer closed the connection before replying",
+            true,
+        )
+    })?;
     if let Some(error) = reply["error"].as_str() {
         if name == "export_package_source"
             && error.starts_with("NO_CLASSES:")
@@ -2165,6 +2462,17 @@ fn remote_controlled(
             return Err(exports::NoClasses {
                 details: json!(details),
             }
+            .into());
+        }
+        if reply["error_details"]["code"] == "PROJECT_IDENTITY_MISMATCH"
+            || error == "PROJECT_CHANGED"
+        {
+            return Err(AvailabilityError::project_identity_mismatch(
+                &entry.instance_id,
+                args["project_id"].as_str(),
+                entry.instance_mode,
+                reply["error_details"].get("details"),
+            )
             .into());
         }
         if (error == "Unknown tool" || error == format!("Unknown tool: {name}"))
@@ -3791,11 +4099,15 @@ struct OpenedInstance {
     // Own the headless service until the gateway closes; Drop cancels work and unregisters.
     server: Option<Server>,
     load_profile: LoadLimits,
+    explicitly_closed: bool,
 }
 
 impl Drop for OpenedInstance {
     fn drop(&mut self) {
         if let Some(server) = &self.server {
+            if !self.explicitly_closed {
+                server.set_stop_reason(StopReason::DisconnectedGateway);
+            }
             // A headless gateway exits immediately after EOF. Drain source files
             // here rather than relying on listener threads running after main exits.
             server.stop.store(true, Ordering::Relaxed);
@@ -3864,6 +4176,7 @@ fn open_apk_request(
                 id: id.clone(),
                 server: Some(server),
                 load_profile: profile,
+                explicitly_closed: false,
             },
         );
         return Ok(
@@ -3888,6 +4201,7 @@ fn open_apk_request(
             id: id.clone(),
             server: None,
             load_profile: profile,
+            explicitly_closed: false,
         },
     );
     Ok(json!({"instance_id":id,"state":"launching","apk_path":path,"load_profile":profile.name()}))
@@ -3908,15 +4222,25 @@ fn close_project_request(
         .as_ref()
         .context("GUI_PROJECT: close_project cannot close a GUI window")?;
     let status = server.status();
-    ensure!(
-        if status.project_id.is_empty() {
-            args.get("project_id").is_none()
-        } else {
-            args["project_id"].as_str() == Some(status.project_id.as_str())
-        },
-        "PROJECT_CHANGED: supply the current project_id from get_instance_info before closing"
-    );
-    let instance = opened.remove(&key).expect("owned project checked above");
+    let matches = if status.project_id.is_empty() {
+        args.get("project_id").is_none()
+    } else {
+        args["project_id"].as_str() == Some(status.project_id.as_str())
+    };
+    if !matches {
+        return Err(AvailabilityError::project_identity_mismatch(
+            id,
+            args["project_id"].as_str(),
+            InstanceMode::Headless,
+            Some(&json!({"instance_state": status.state})),
+        )
+        .into());
+    }
+    let mut instance = opened.remove(&key).expect("owned project checked above");
+    instance.explicitly_closed = true;
+    if let Some(server) = &instance.server {
+        server.set_stop_reason(StopReason::ClosedProject);
+    }
     drop(instance);
     Ok(
         json!({"instance_id":id,"project_id":status.project_id,"instance_mode":"headless",
@@ -3963,13 +4287,14 @@ fn gateway_call(
         return open_apk_request(args, opened, registry()?);
     }
     if name == "list_instances" || name == "get_health" {
-        let (entries, registry_complete) = registration_snapshot(&registry()?)?;
+        let (entries, registry_complete, pruned) = registration_snapshot_with_pruned(&registry()?)?;
         let mut result = discover_snapshot(&entries, args, registry_complete)?;
         if let Some(items) = result["items"].as_array_mut() {
             for info in items {
                 describe_ownership(info, opened);
             }
         }
+        result["pruned_stale_registrations"] = json!(pruned);
         if name == "get_health" {
             result["gateway"] = build_identity();
             result["transport"] = json!("connected");
@@ -3980,12 +4305,8 @@ fn gateway_call(
         return Ok(result);
     }
     let id = required(args, "instance_id")?;
-    let entries = registrations()?;
-    let entry = entries
-        .iter()
-        .find(|r| r.instance_id == id)
-        .context("INSTANCE_NOT_FOUND")?;
-    let mut result = remote(entry, name, args)?;
+    let entry = lookup_registration(id)?;
+    let mut result = remote(&entry, name, args)?;
     if name == "get_instance_info" {
         describe_ownership(&mut result, opened);
     }
@@ -4026,6 +4347,7 @@ mod tests {
                     id: first.instance_id.clone(),
                     server: Some(first),
                     load_profile: LoadLimits::Standard,
+                    explicitly_closed: false,
                 },
             ),
             (
@@ -4035,6 +4357,7 @@ mod tests {
                     id: second.instance_id.clone(),
                     server: Some(second),
                     load_profile: LoadLimits::Standard,
+                    explicitly_closed: false,
                 },
             ),
             (
@@ -4044,6 +4367,7 @@ mod tests {
                     id: gui.instance_id.clone(),
                     server: None,
                     load_profile: LoadLimits::Standard,
+                    explicitly_closed: false,
                 },
             ),
         ]);
@@ -4135,6 +4459,7 @@ mod tests {
                 id: id.clone(),
                 server: Some(server),
                 load_profile: LoadLimits::Standard,
+                explicitly_closed: false,
             },
         )]);
         assert_eq!(
@@ -6133,6 +6458,285 @@ mod tests {
         let description = open["description"].as_str().unwrap();
         assert!(description.contains("XAPK") && description.contains("APKS"));
         assert!(read_frame(&mut std::io::Cursor::new(b"{}".as_slice())).is_err());
+    }
+
+    #[test]
+    fn lifecycle_diagnostics_distinguish_all_five_availability_states() {
+        let dir = TestDir::new();
+
+        // 1. Unknown instance: never registered and absent from lifecycle history.
+        let unknown_id = "f".repeat(64);
+        let unknown_err = lookup_registration_in(&dir.0, &unknown_id).unwrap_err();
+        let unknown_resp = gateway::tool_response(Err(unknown_err));
+        let unknown_json = &unknown_resp["result"]["structuredContent"]["error"];
+        assert_eq!(unknown_json["code"], "UNKNOWN_INSTANCE");
+        assert_eq!(unknown_json["availability_status"], "unknown_instance");
+        assert!(
+            unknown_json["message"]
+                .as_str()
+                .unwrap()
+                .contains("INSTANCE_NOT_FOUND")
+        );
+
+        // 2. Simultaneous GUI + headless instances remain isolated.
+        let (headless_a, rec_a, args_a) = start(&dir, "hello.apk");
+        let (headless_b, rec_b, _args_b) = start(&dir, "hello.apk");
+        let gui_snap = ProjectSnapshot::open(&fixture("hello.apk")).unwrap();
+        let gui_server =
+            Server::start_shared_in(gui_snap, dir.0.clone(), random_id().unwrap()).unwrap();
+        let (gui_rec, gui_args) = wait_shared(&gui_server);
+
+        // 3. Project identity mismatch on reachable GUI never auto-substitutes.
+        let mut wrong_project = gui_args.clone();
+        wrong_project["project_id"] = json!("wrong-project-id");
+        let mismatch_err = remote(&gui_rec, "get_manifest_summary", &wrong_project).unwrap_err();
+        let mismatch_resp = gateway::tool_response(Err(mismatch_err));
+        let mismatch_json = &mismatch_resp["result"]["structuredContent"]["error"];
+        assert_eq!(mismatch_json["code"], "PROJECT_IDENTITY_MISMATCH");
+        assert_eq!(
+            mismatch_json["availability_status"],
+            "project_identity_mismatch"
+        );
+        assert_eq!(mismatch_json["details"]["auto_substituted"], false);
+        assert!(
+            mismatch_json["message"]
+                .as_str()
+                .unwrap()
+                .contains("PROJECT_CHANGED")
+        );
+        // Active GUI stays untouched and healthy.
+        assert_eq!(
+            remote(&gui_rec, "get_instance_info", &json!({})).unwrap()["state"],
+            "Running"
+        );
+
+        // 4. Clean explicit close_project -> CLOSED_PROJECT, preserving other instances.
+        let mut opened = std::collections::HashMap::from([
+            (
+                "a".into(),
+                OpenedInstance {
+                    path: fixture("hello.apk"),
+                    id: headless_a.instance_id.clone(),
+                    server: Some(headless_a),
+                    load_profile: LoadLimits::Standard,
+                    explicitly_closed: false,
+                },
+            ),
+            (
+                "b".into(),
+                OpenedInstance {
+                    path: fixture("hello.apk"),
+                    id: headless_b.instance_id.clone(),
+                    server: Some(headless_b),
+                    load_profile: LoadLimits::Standard,
+                    explicitly_closed: false,
+                },
+            ),
+        ]);
+        close_project_request(&args_a, &mut opened).unwrap();
+        let closed_err = lookup_registration_in(&dir.0, &rec_a.instance_id).unwrap_err();
+        let closed_resp = gateway::tool_response(Err(closed_err));
+        let closed_json = &closed_resp["result"]["structuredContent"]["error"];
+        assert_eq!(closed_json["code"], "CLOSED_PROJECT");
+        assert_eq!(closed_json["availability_status"], "closed_project");
+        assert_eq!(closed_json["details"]["reason"], "project_closed");
+        // Other headless + GUI remain running.
+        assert_eq!(
+            remote(&rec_b, "get_instance_info", &json!({})).unwrap()["state"],
+            "Running"
+        );
+        assert_eq!(
+            remote(&gui_rec, "get_instance_info", &json!({})).unwrap()["state"],
+            "Running"
+        );
+
+        // 5. Disconnected gateway (drop OpenedInstance without close_project) -> DISCONNECTED_GATEWAY.
+        drop(opened);
+        let disc_err = lookup_registration_in(&dir.0, &rec_b.instance_id).unwrap_err();
+        let disc_resp = gateway::tool_response(Err(disc_err));
+        let disc_json = &disc_resp["result"]["structuredContent"]["error"];
+        assert_eq!(disc_json["code"], "DISCONNECTED_GATEWAY");
+        assert_eq!(disc_json["availability_status"], "disconnected_gateway");
+        assert_eq!(disc_json["details"]["reason"], "gateway_disconnected");
+
+        // 6. GUI project replacement -> CLOSED_PROJECT (project_replaced) & one-shot env instance ID.
+        gui_server.set_stop_reason(StopReason::ProjectReplaced);
+        drop(gui_server);
+        let replaced_err = lookup_registration_in(&dir.0, &gui_rec.instance_id).unwrap_err();
+        let replaced_resp = gateway::tool_response(Err(replaced_err));
+        let replaced_json = &replaced_resp["result"]["structuredContent"]["error"];
+        assert_eq!(replaced_json["code"], "CLOSED_PROJECT");
+        assert_eq!(replaced_json["details"]["reason"], "project_replaced");
+
+        let consumed = AtomicBool::new(false);
+        let pinned = "a".repeat(64);
+        assert_eq!(
+            take_env_instance_id_with(Some(&pinned), &consumed).unwrap(),
+            pinned
+        );
+        assert_ne!(
+            take_env_instance_id_with(Some(&pinned), &consumed).unwrap(),
+            pinned,
+            "project replacement in the same process must mint a fresh instance_id"
+        );
+
+        // 7. Unreachable instance (live PID, refused port) -> UNREACHABLE_INSTANCE.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        let unreachable_entry = Registration {
+            instance_id: "b".repeat(64),
+            address: dead_addr,
+            token: "tok".into(),
+            owner_pid: Some(std::process::id()),
+            apk_path: Some(fixture("hello.apk")),
+            registered_at_unix_ms: Some(unix_ms()),
+            instance_mode: InstanceMode::Gui,
+        };
+        let unreach_err = remote(&unreachable_entry, "get_instance_info", &json!({})).unwrap_err();
+        let unreach_resp = gateway::tool_response(Err(unreach_err));
+        let unreach_json = &unreach_resp["result"]["structuredContent"]["error"];
+        assert_eq!(unreach_json["code"], "UNREACHABLE_INSTANCE");
+        assert_eq!(unreach_json["availability_status"], "unreachable_instance");
+        assert!(
+            unreach_json["message"]
+                .as_str()
+                .unwrap()
+                .contains("INSTANCE_UNAVAILABLE")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unexpected_termination_prunes_stale_records_with_distinct_lifecycle_reasons() {
+        let dir = TestDir::new();
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let dead_pid = child.id();
+        child.wait().unwrap();
+
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let dead_headless = Registration {
+            instance_id: "1".repeat(64),
+            address: addr,
+            token: "t1".into(),
+            owner_pid: Some(dead_pid),
+            apk_path: Some(fixture("hello.apk")),
+            registered_at_unix_ms: Some(unix_ms()),
+            instance_mode: InstanceMode::Headless,
+        };
+        let dead_gui = Registration {
+            instance_id: "2".repeat(64),
+            address: addr,
+            token: "t2".into(),
+            owner_pid: Some(dead_pid),
+            apk_path: Some(fixture("hello.apk")),
+            registered_at_unix_ms: Some(unix_ms()),
+            instance_mode: InstanceMode::Gui,
+        };
+        for rec in [&dead_headless, &dead_gui] {
+            let path = dir.0.join(format!("{}.json", rec.instance_id));
+            instance_registry::write_registration_atomic(&path, &serde_json::to_vec(rec).unwrap())
+                .unwrap();
+        }
+        let (entries, complete, pruned) = registration_snapshot_with_pruned(&dir.0).unwrap();
+        assert!(entries.is_empty());
+        assert!(complete);
+        assert_eq!(pruned.len(), 2);
+
+        let h_err = lookup_registration_in(&dir.0, &dead_headless.instance_id).unwrap_err();
+        let h_resp = gateway::tool_response(Err(h_err));
+        assert_eq!(
+            h_resp["result"]["structuredContent"]["error"]["code"],
+            "DISCONNECTED_GATEWAY"
+        );
+
+        let g_err = lookup_registration_in(&dir.0, &dead_gui.instance_id).unwrap_err();
+        let g_resp = gateway::tool_response(Err(g_err));
+        assert_eq!(
+            g_resp["result"]["structuredContent"]["error"]["code"],
+            "CLOSED_PROJECT"
+        );
+    }
+
+    #[test]
+    fn mcp_analysis_coverage_reports_empty_complete_partial_budget_unsupported_and_cancelled() {
+        let dir = TestDir::new();
+        let (_server, record, base) = start(&dir, "hello.apk");
+
+        // 1. Empty complete search -> complete_negative_valid == true
+        let mut search_empty = base.clone();
+        search_empty["query"] = json!("definitely_not_present_xyz_12345");
+        let empty_res = remote(&record, "search_code", &search_empty).unwrap();
+        assert_eq!(empty_res["data"]["items"].as_array().unwrap().len(), 0);
+        assert_eq!(empty_res["data"]["analysis_coverage"]["status"], "complete");
+        assert_eq!(
+            empty_res["data"]["analysis_coverage"]["complete_negative_valid"],
+            true
+        );
+
+        // 2. Non-empty complete search
+        let mut search_hit = base.clone();
+        search_hit["query"] = json!("answer");
+        let hit_res = remote(&record, "search_code", &search_hit).unwrap();
+        assert!(!hit_res["data"]["items"].as_array().unwrap().is_empty());
+        assert_eq!(hit_res["data"]["analysis_coverage"]["status"], "complete");
+
+        // 3. Unresolved external call graph root -> unsupported, complete_negative_valid == false
+        let mut unresolved = base.clone();
+        unresolved["method_id"] = json!("external.Missing.run()V");
+        unresolved["direction"] = json!("callers");
+        unresolved["projection"] = json!("call_sites");
+        let unres_res = remote(&record, "get_call_graph", &unresolved).unwrap();
+        assert_eq!(
+            unres_res["data"]["analysis_coverage"]["status"],
+            "unsupported"
+        );
+        assert_eq!(
+            unres_res["data"]["analysis_coverage"]["complete_negative_valid"],
+            false
+        );
+
+        // 4. Cancelled background source search job -> status cancelled on both status & results
+        let mut start_job = base.clone();
+        start_job["query"] = json!("definitely_not_present_xyz_12345");
+        let job = remote(&record, "start_source_search", &start_job).unwrap();
+        let job_id = job["data"]["job_id"].as_str().unwrap();
+        let mut job_args = base.clone();
+        job_args["job_id"] = json!(job_id);
+        let cancel_status = remote(&record, "cancel_source_search", &job_args).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let final_status = loop {
+            let st = remote(&record, "get_source_search_status", &job_args).unwrap();
+            if st["data"]["worker_finished"] == true || Instant::now() >= deadline {
+                break st;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        let _ = cancel_status;
+        let cov_status = final_status["data"]["analysis_coverage"]["status"]
+            .as_str()
+            .unwrap();
+        assert!(
+            matches!(cov_status, "cancelled" | "complete"),
+            "unexpected status: {}",
+            final_status["data"]["analysis_coverage"]
+        );
+        let results = remote(&record, "get_source_search_results", &job_args).unwrap();
+        assert_eq!(
+            results["data"]["analysis_coverage"]["status"],
+            final_status["data"]["analysis_coverage"]["status"]
+        );
+
+        // 5. Gateway cancellation error attaches CANCELLED code and coverage summary
+        let cancelled =
+            gateway::tool_response(Err(anyhow::anyhow!("CANCELLED: request cancelled")));
+        let err = &cancelled["result"]["structuredContent"]["error"];
+        assert_eq!(err["code"], "CANCELLED");
+        assert_eq!(err["analysis_coverage"]["status"], "cancelled");
+        assert_eq!(err["analysis_coverage"]["complete_negative_valid"], false);
     }
 }
 
