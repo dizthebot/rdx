@@ -150,6 +150,9 @@ fn six_concurrent_process_closures_retain_all_records_across_20_rounds() {
     for round in 0..20 {
         let home = tempfile::tempdir().unwrap();
         let home_path = home.path().to_path_buf();
+        // Force one round through the pending path even on idle hosts.
+        let primary =
+            (round == 0).then(|| lock_ledger(&home_path.join(".rdx/mcp"), ".lifecycle.lock"));
         let barrier = Arc::new(Barrier::new(6));
 
         let ids: Vec<String> = thread::scope(|scope| {
@@ -181,6 +184,21 @@ fn six_concurrent_process_closures_retain_all_records_across_20_rounds() {
                 .collect()
         });
 
+        drop(primary);
+        // A writer that timed out on the primary lock may have published to
+        // pending storage. The next gateway must see all closures and drain it.
+        let mut inspector = GatewayChild::spawn(&home_path, &[], &[]);
+        for iid in &ids {
+            let res = inspector.call("get_instance_info", json!({"instance_id": iid}));
+            assert_eq!(res["isError"], true);
+            assert_eq!(
+                res["structuredContent"]["error"]["code"], "CLOSED_PROJECT",
+                "round {round}: wrong diagnostic for {iid}: {res}"
+            );
+        }
+        inspector.disconnect();
+        assert!(pending_records(&home_path.join(".rdx/mcp")).is_empty());
+
         let log_path = home_path.join(".rdx/mcp/.lifecycle.log");
         let text = fs::read_to_string(&log_path)
             .unwrap_or_else(|e| panic!("round {round}: failed reading lifecycle log: {e}"));
@@ -202,18 +220,6 @@ fn six_concurrent_process_closures_retain_all_records_across_20_rounds() {
                 "round {round}: missing record for {iid}:\n{text}"
             );
         }
-
-        // Verify a fresh gateway sees CLOSED_PROJECT for every single one of the 6 closed IDs.
-        let mut inspector = GatewayChild::spawn(&home_path, &[], &[]);
-        for iid in &ids {
-            let res = inspector.call("get_instance_info", json!({"instance_id": iid}));
-            assert_eq!(res["isError"], true);
-            assert_eq!(
-                res["structuredContent"]["error"]["code"], "CLOSED_PROJECT",
-                "round {round}: wrong diagnostic for {iid}: {res}"
-            );
-        }
-        inspector.disconnect();
     }
 }
 
@@ -515,10 +521,53 @@ fn explicit_close_project_under_long_lock_contention_survives_process_exit() {
     eprintln!("P2.1 multi-process close_project under 2.2s lock contention: close_ms={close_ms}ms");
 }
 
-/// Review 4 P2.1: Six simultaneous OS processes closing projects across 14 rounds
-/// (84 closures total) while `.lifecycle.lock` is held exclusively must NEVER exceed
-/// 64 pending records, must preserve the newest 64 records, and must drain cleanly
-/// into `.lifecycle.log` once the primary lock is released.
+fn lock_ledger(dir: &Path, name: &str) -> fs::File {
+    fs::create_dir_all(dir).unwrap();
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join(name))
+        .unwrap();
+    file.lock().unwrap();
+    file
+}
+
+fn pending_records(dir: &Path) -> Vec<Value> {
+    let mut records: Vec<Value> = match fs::read_to_string(dir.join(".lifecycle.pending.log")) {
+        Ok(text) => text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => panic!("read pending ledger: {e}"),
+    };
+    assert!(records.len() <= 64, "pending ledger exceeded capacity");
+    let mut overflow = 0;
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(".lifecycle.ovf.")
+            && path.extension().is_some_and(|ext| ext == "evt")
+        {
+            overflow += 1;
+            records.push(serde_json::from_slice(&fs::read(path).unwrap()).unwrap());
+        }
+    }
+    assert!(overflow <= 64, "overflow exceeded capacity");
+    assert!(
+        !dir.join(".lifecycle.pending").exists(),
+        "unexpected legacy spool"
+    );
+    records
+}
+
+/// The pending ledger and emergency slots each have a 64-record limit.
+/// After recovery the primary ledger must contain exactly the newest 64.
 #[test]
 fn six_concurrent_processes_across_14_rounds_under_lock_never_exceed_64_pending() {
     let home = tempfile::tempdir().unwrap();
@@ -526,44 +575,14 @@ fn six_concurrent_processes_across_14_rounds_under_lock_never_exceed_64_pending(
     let home_path = home.path().to_path_buf();
     let tmp_path = tmp_env.path().to_path_buf();
     let mcp_dir = home_path.join(".rdx/mcp");
-    fs::create_dir_all(&mcp_dir).unwrap();
     let apk = hello_apk();
-
-    // Hold `.lifecycle.lock` exclusively across all 14 rounds.
-    let lock_file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(mcp_dir.join(".lifecycle.lock"))
-        .expect("open .lifecycle.lock");
-    lock_file.lock().expect("lock .lifecycle.lock");
-
-    let count_pending = |dir: &Path| -> Vec<Value> {
-        let mut records = Vec::new();
-        if let Ok(text) = fs::read_to_string(dir.join(".lifecycle.pending.log")) {
-            for line in text.lines() {
-                if let Ok(val) = serde_json::from_str::<Value>(line) {
-                    records.push(val);
-                }
-            }
-        }
-        if let Ok(rd) = fs::read_dir(dir.join(".lifecycle.pending")) {
-            for entry in rd.flatten() {
-                if entry.path().extension().is_some_and(|e| e == "evt")
-                    && let Ok(text) = fs::read_to_string(entry.path())
-                    && let Ok(val) = serde_json::from_str::<Value>(&text)
-                {
-                    records.push(val);
-                }
-            }
-        }
-        records
-    };
-
-    let mut max_observed = 0usize;
-    let mut round_ids: Vec<Vec<String>> = Vec::with_capacity(14);
+    let lock_file = lock_ledger(&mcp_dir, ".lifecycle.lock");
+    let mut history = std::collections::BTreeSet::new();
     for round in 0..14usize {
+        // A slow worker can miss both lock deadlines. Exercise that path
+        // deterministically before and after the pending ledger fills.
+        let pending_lock =
+            matches!(round, 0 | 13).then(|| lock_ledger(&mcp_dir, ".lifecycle.pending.lock"));
         let barrier = Arc::new(Barrier::new(6));
         let ids: Vec<String> = thread::scope(|scope| {
             let mut handles = Vec::new();
@@ -595,52 +614,41 @@ fn six_concurrent_processes_across_14_rounds_under_lock_never_exceed_64_pending(
                 .map(|h| h.join().expect("worker panicked"))
                 .collect()
         });
-        let pending = count_pending(&mcp_dir);
-        max_observed = max_observed.max(pending.len());
-        assert!(
-            pending.len() <= 64,
-            "round {round}: pending count {} exceeded 64!",
-            pending.len()
-        );
-        let expected_after_round = ((round + 1) * 6).min(64);
-        assert_eq!(
-            pending.len(),
-            expected_after_round,
-            "round {round}: expected {expected_after_round} pending records, got {}",
-            pending.len()
-        );
-        round_ids.push(ids);
+        drop(pending_lock);
+        let pending = pending_records(&mcp_dir);
+        let mut recorded = std::collections::HashMap::new();
+        for entry in &pending {
+            let id = entry["instance_id"].as_str().unwrap();
+            let time = entry["timestamp_unix_ms"].as_u64().unwrap();
+            assert_eq!(entry["reason"], "project_closed");
+            assert!(
+                recorded.insert(id, time).is_none(),
+                "duplicate closure {id}"
+            );
+        }
+        for id in ids {
+            let time = *recorded.get(id.as_str()).unwrap_or_else(|| {
+                panic!("round {round}: missing closure {id} across pending and overflow")
+            });
+            assert!(history.insert((time, id)));
+        }
+        // Check the actual IDs after every round, including the boundary
+        // round with tied timestamps. Never infer success from counts alone.
+        for (time, id) in history.iter().rev().take(64) {
+            assert_eq!(
+                recorded.get(id.as_str()),
+                Some(time),
+                "round {round}: lost {id}"
+            );
+        }
     }
-
-    assert_eq!(max_observed, 64, "max observed pending count must be 64");
-    let final_pending = count_pending(&mcp_dir);
-    assert_eq!(final_pending.len(), 64);
-
-    // Every single closure from the latest 10 full rounds (rounds 4..14 = 60 records) must be retained,
-    // and none of the oldest 3 full rounds (rounds 0..3 = 18 records) may remain.
-    let pending_ids: std::collections::HashSet<&str> = final_pending
+    assert_eq!(history.len(), 84);
+    let expected_retained: Vec<_> = history
         .iter()
-        .filter_map(|v| v["instance_id"].as_str())
+        .rev()
+        .take(64)
+        .map(|(_, id)| id.as_str())
         .collect();
-    for (r, ids) in round_ids.iter().enumerate().skip(4) {
-        for id in ids {
-            assert!(
-                pending_ids.contains(id.as_str()),
-                "newest round {r} record {id} missing from pending ledger"
-            );
-        }
-    }
-    for (r, ids) in round_ids.iter().enumerate().take(3) {
-        for id in ids {
-            assert!(
-                !pending_ids.contains(id.as_str()),
-                "oldest round {r} record {id} should have been evicted"
-            );
-        }
-    }
-
-    // Release `.lifecycle.lock` -> fresh gateway lookup drains all 64 pending records into `.lifecycle.log`.
-    lock_file.unlock().expect("unlock .lifecycle.lock");
     drop(lock_file);
 
     let t_str = tmp_path.to_string_lossy().into_owned();
@@ -654,10 +662,6 @@ fn six_concurrent_processes_across_14_rounds_under_lock_never_exceed_64_pending(
             .is_empty(),
         "pending records must never appear as live instances"
     );
-    let expected_retained: Vec<String> = final_pending
-        .iter()
-        .map(|v| v["instance_id"].as_str().unwrap().to_owned())
-        .collect();
     for id in &expected_retained {
         let info = inspector.call("get_instance_info", json!({"instance_id": id}));
         assert_eq!(info["isError"], true);
@@ -669,19 +673,20 @@ fn six_concurrent_processes_across_14_rounds_under_lock_never_exceed_64_pending(
     inspector.disconnect();
 
     assert!(
-        count_pending(&mcp_dir).is_empty(),
+        pending_records(&mcp_dir).is_empty(),
         "pending ledger must be empty after drain"
     );
     let committed_text = fs::read_to_string(mcp_dir.join(".lifecycle.log")).unwrap();
     let committed: Vec<Value> = committed_text
         .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
+        .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(committed.len(), 64);
-    eprintln!(
-        "Review 4 P2.1 (6x14 concurrent under lock): max_observed_pending={max_observed}, committed_after_drain={}",
-        committed.len()
-    );
+    let ids: Vec<_> = committed
+        .iter()
+        .rev()
+        .map(|entry| entry["instance_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, expected_retained);
 }
 
 /// Review 5 P2.3: Exact multi-process reproduction of holding BOTH `.lifecycle.lock`
@@ -701,19 +706,8 @@ fn dual_lock_contention_close_project_preserves_record_within_budget_and_survive
     let (instance_id, project_id) = gw.open_headless_and_wait(&apk, "dual-lock-close-1");
 
     // Hold BOTH `.lifecycle.lock` AND `.lifecycle.pending.lock` exclusively.
-    let open_lock = |name: &str| {
-        let f = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(mcp_dir.join(name))
-            .unwrap_or_else(|e| panic!("open {name}: {e}"));
-        f.lock().unwrap_or_else(|e| panic!("lock {name}: {e}"));
-        f
-    };
-    let primary_lock = open_lock(".lifecycle.lock");
-    let pending_lock = open_lock(".lifecycle.pending.lock");
+    let primary_lock = lock_ledger(&mcp_dir, ".lifecycle.lock");
+    let pending_lock = lock_ledger(&mcp_dir, ".lifecycle.pending.lock");
 
     // Call close_project while BOTH locks are held.
     let t_close = Instant::now();
