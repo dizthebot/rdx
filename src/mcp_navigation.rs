@@ -514,6 +514,9 @@ fn root_summary(method: &Value, index: usize, status: &str, item: &Value) -> Val
         "root_resolution":data["root_resolution"],
         "resolved_root_method_id":data["resolved_root_method_id"],
         "root_resolution_complete":data["root_resolution_complete"],
+        "root_body":data["root_body"],
+        "root_body_kind":data["root_body_kind"],
+        "root_body_available":data["root_body_available"],
         "scan_complete":data["scan_complete"], "depth_boundary_reached":data["depth_boundary_reached"],
         "semantic_edges_complete":data["semantic_edges"]["complete"],
         "next_offset":data["next_offset"], "error":item["error"]
@@ -636,7 +639,7 @@ pub(super) fn batch(
             result["failed_queries"] = json!(failed + usize::from(is_error));
             result["next_method_offset"] = json!((i + 1 < methods.len()).then_some(i + 1));
             result["complete"] = json!(i + 1 == methods.len());
-            if serde_json::to_vec(&result)?.len() > output_budget {
+            if serde_json::to_vec(&result)?.len() + 256 > output_budget {
                 result["results"].as_array_mut().unwrap().pop();
                 result["root_summaries"][i] = pending;
                 break;
@@ -644,7 +647,7 @@ pub(super) fn batch(
             index_status = current_index_status;
         } else {
             let size = serde_json::to_vec(&item)?.len();
-            if bytes + size > output_budget {
+            if bytes + size + 256 > output_budget {
                 break;
             }
             bytes += size;
@@ -670,6 +673,7 @@ pub(super) fn batch(
     } else {
         engine.invoke_index.status()
     };
+    crate::analysis_coverage::attach_mcp_coverage("get_call_graph_batch", &mut result);
     ensure!(
         serde_json::to_vec(&result)?.len() <= output_budget,
         "Batch metadata exceeds max_output_bytes; increase the explicit budget"

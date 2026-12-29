@@ -413,6 +413,8 @@ fn run_bounded(
             Sha256::digest(format!("{session}:{payload}:{session}"))
         ))
     };
+    let resumed_from_cursor = args["resume_cursor"].is_string();
+    let started_from_beginning = !resumed_from_cursor && query.offset == 0;
     Ok(
         json!({"mode":"identifiers","execution_mode":"scan","projection":projection,"items":items,
         "total":complete.then_some(cursor.matches),"matches_so_far":cursor.matches,"page_matches":cursor.matches-initial_matches,
@@ -421,7 +423,8 @@ fn run_bounded(
         "coverage_complete":complete,"exhausted":complete,"next_cursor":next,"next_offset":Value::Null,
         "scanned_classes":cursor.class,"page_completed_classes":cursor.class-first_class,"total_classes":names.len(),
         "index_complete":false,"index_cached":false,"pagination_order":"class_then_metadata_and_dex_instruction",
-        "pagination":"cursor","offset":query.offset,"scope":IDENTIFIER_SCOPE,
+        "pagination":"cursor","offset":query.offset,"started_from_beginning":started_from_beginning,
+        "resumed_from_cursor":resumed_from_cursor,"scope":IDENTIFIER_SCOPE,
         "caller_projection_scope":"Methods containing matching occurrences; class and field-only matches contribute to summary counts but have no caller row",
         "elapsed_ms":start.elapsed().as_millis()}),
     )

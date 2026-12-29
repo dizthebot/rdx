@@ -119,11 +119,14 @@ pub(crate) fn search(
             break;
         }
     }
+    let resumed_from_cursor = args["resume_cursor"].is_string();
     let cursor = next.map(|scan| json!({"query":binding,"scan":scan}).to_string());
     Ok(
         json!({"class_id":owner,"case":case,"method_id":dispatcher,"items":items,
         "unresolved_sites":unresolved,"candidate_sites_examined":examined,"scan_complete":complete,
-        "page_proofs_complete":unresolved.is_empty(),"next_cursor":cursor,"offset_unit":"16-bit DEX code units",
+        "page_proofs_complete":unresolved.is_empty(),"next_cursor":cursor,
+        "started_from_beginning":!resumed_from_cursor,"resumed_from_cursor":resumed_from_cursor,
+        "offset_unit":"16-bit DEX code units",
         "scope":"Known invoke-direct constructor sites. Constant/move arguments or fixed constructor constants, constructor field stores and dispatcher switch are proven by get_lambda_branch. Unresolved sites must be reviewed; normal constructor completion and no reflection/native discriminator mutation are assumed."}),
     )
 }

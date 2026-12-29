@@ -347,8 +347,11 @@ fn search_page(
     } else {
         Some(continuation.encode(&position)?)
     };
+    let resumed_from_cursor = args["resume_cursor"].is_string();
+    let started_from_beginning = !resumed_from_cursor && first_page_line == 1;
     Ok(
         json!({"items":items,"line_offset":first_page_line,"next_line":(!done).then_some(position.next_line),"next_cursor":cursor,
+        "started_from_beginning":started_from_beginning,"resumed_from_cursor":resumed_from_cursor,
         "scan_complete":done,"coverage_complete":complete,"page_boundary":boundary,"line_bytes_limit":MAX_LINE_BYTES,
         "coverage":{"scope":scope_label,"first_line":position.first_line,"scanned_through_line":position.next_line-1,
             "examined_lines":position.examined_lines,"skipped_oversized_lines":position.skipped_oversized_lines,

@@ -129,6 +129,157 @@ fn bytecode_includes_parameter_annotations_and_descriptors() {
 }
 
 #[test]
+fn bytecode_presents_readable_packed_sparse_switches_and_exception_ranges() {
+    let project = fixture("bytecode.dex");
+    let class = project.engine().dex_class("sample.Bytecode").unwrap();
+    let listing = bytecode::render(&project, "sample.Bytecode", &AtomicBool::new(false)).unwrap();
+    let text = listing.class_smali().unwrap();
+
+    // Packed switch header shows case range & switch owner; each case shows explicit key + delta.
+    assert!(
+        text.contains(".packed-switch -2  # cases -2..="),
+        "missing packed-switch range header:\n{text}"
+    );
+    assert!(
+        text.contains("# case -2 (+0x"),
+        "missing packed-switch case annotation:\n{text}"
+    );
+
+    // Sparse switch header shows case count & switch owner; keys and target words are explicitly
+    // labeled without falling back to an unlabeled `# data` wall.
+    assert!(
+        text.contains(".sparse-switch  # "),
+        "missing sparse-switch header:\n{text}"
+    );
+    assert!(
+        text.contains("-100 -> :loc_") && text.contains("# key[0]"),
+        "missing sparse-switch key annotation:\n{text}"
+    );
+    assert!(
+        text.contains("# sparse target[0] (case -100) -> :loc_"),
+        "missing sparse-switch target word annotation:\n{text}"
+    );
+    assert!(
+        !text.contains("    # data\n"),
+        "valid switches should not emit unlabeled # data rows:\n{text}"
+    );
+
+    // Exception ranges show inline try/end-try/catch annotations plus grouped bottom handlers.
+    assert!(
+        text.contains("# try#0 {:loc_"),
+        "missing inline try start marker:\n{text}"
+    );
+    assert!(
+        text.contains("# end try#0 {:loc_"),
+        "missing inline try end marker:\n{text}"
+    );
+    assert!(
+        text.contains("# catchall [try#0] for :loc_") || text.contains("# catch "),
+        "missing inline catch handler marker:\n{text}"
+    );
+    assert!(
+        text.contains("# Exception handlers ("),
+        "missing exception handlers summary header:\n{text}"
+    );
+    assert!(
+        text.contains(".catchall {:loc_") && text.contains("# try#0"),
+        "missing try index on .catchall directive:\n{text}"
+    );
+
+    // Exact original word & offset preservation across every method.
+    for (index, method) in class.methods.iter().enumerate() {
+        let start = listing.methods[index].row;
+        let end = listing
+            .methods
+            .get(index + 1)
+            .map_or(listing.len(), |m| m.row);
+        let mut words = vec![];
+        for n in start..end {
+            let line = listing.line(class, n);
+            if let Some(pc) = line.pc {
+                assert_eq!(pc as usize, words.len());
+            }
+            words.extend_from_slice(line.words);
+        }
+        assert_eq!(
+            words,
+            method
+                .code
+                .as_ref()
+                .map_or(&[][..], |c| &c.instructions[..])
+        );
+    }
+}
+
+#[test]
+fn malformed_switch_payload_is_explicitly_identified_and_preserves_raw_words() {
+    let intact = fixture("bytecode.dex");
+    let class = intact.engine().dex_class("sample.Bytecode").unwrap();
+    // Locate the first method containing a packed-switch (0x0100) or sparse-switch (0x0200) payload.
+    let (method_idx, method, payload_pc) = class
+        .methods
+        .iter()
+        .enumerate()
+        .find_map(|(idx, m)| {
+            let code = m.code.as_ref()?;
+            let mut pc = 0;
+            while pc < code.instructions.len() {
+                if matches!(code.instructions[pc], 0x0100 | 0x0200) {
+                    return Some((idx, m, pc));
+                }
+                pc += 1;
+            }
+            None
+        })
+        .expect("bytecode.dex should contain a switch payload");
+    let code = method.code.as_ref().unwrap();
+    let mut bytes = include_bytes!("fixtures/bytecode.dex").to_vec();
+    // Corrupt the payload size word (at payload_pc + 1) so the payload overflows the method body.
+    let size_byte_offset = code.offset as usize + 16 + (payload_pc + 1) * 2;
+    bytes[size_byte_offset] = 0xff;
+    bytes[size_byte_offset + 1] = 0x7f;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("malformed-switch.dex");
+    std::fs::write(&path, bytes).unwrap();
+    let project = ProjectSnapshot::open(&path).unwrap();
+    let corrupted_class = project.engine().dex_class("sample.Bytecode").unwrap();
+    let listing = bytecode::render(&project, "sample.Bytecode", &AtomicBool::new(false)).unwrap();
+    assert!(!listing.warnings.is_empty());
+    assert!(listing.method_smali(method_idx).is_none());
+
+    let start = listing.methods[method_idx].row;
+    let end = listing
+        .methods
+        .get(method_idx + 1)
+        .map_or(listing.len(), |m| m.row);
+    let mut lines = Vec::new();
+    let mut words = Vec::new();
+    for row in start..end {
+        let line = listing.line(corrupted_class, row);
+        if let Some(pc) = line.pc {
+            assert_eq!(pc as usize, words.len());
+        }
+        words.extend_from_slice(line.words);
+        lines.push(line.smali.to_owned());
+    }
+    let joined = lines.join("\n");
+    assert!(joined.contains("# Smali unavailable"), "{joined}");
+    assert!(
+        joined.contains("# malformed/unsupported raw data"),
+        "malformed payload should be explicitly labeled:\n{joined}"
+    );
+    assert_eq!(
+        words,
+        corrupted_class.methods[method_idx]
+            .code
+            .as_ref()
+            .unwrap()
+            .instructions
+    );
+}
+
+#[test]
 #[ignore = "Set RDX_SMALI_JAR to an Apktool jar containing SmaliBuilder; development check only"]
 fn bytecode_assembles_and_round_trips() {
     let jar = std::env::var("RDX_SMALI_JAR").unwrap();

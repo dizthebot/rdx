@@ -532,15 +532,19 @@ impl Ready {
                         .clone()
                         .on_hover_text(text.chars().take(2048).collect::<String>());
                 }
-                label(
-                    2,
-                    preview.as_deref().unwrap_or(text),
-                    if text.trim_start().starts_with(['.', ':']) {
-                        ui.visuals().hyperlink_color
-                    } else {
-                        ui.visuals().text_color()
-                    },
-                );
+                let trimmed = text.trim_start();
+                let color = if trimmed.starts_with(['.', ':']) {
+                    ui.visuals().hyperlink_color
+                } else if trimmed.starts_with("# Smali unavailable")
+                    || trimmed.starts_with("# malformed/unsupported")
+                {
+                    ui.visuals().warn_fg_color
+                } else if trimmed.starts_with('#') {
+                    ui.visuals().weak_text_color()
+                } else {
+                    ui.visuals().text_color()
+                };
+                label(2, preview.as_deref().unwrap_or(text), color);
                 if !line.words.is_empty() {
                     label(3, &binary(line.words), ui.visuals().weak_text_color());
                 }

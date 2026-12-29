@@ -303,8 +303,11 @@ pub(super) fn search_hits_with_progress(
         item[if resource {"path"} else {"class_id"}] = json!(hit.origin.name);
         item
     }).collect();
+    let started_from_beginning =
+        offset == 0 && source_offset == 0 && args["resume_cursor"].is_null();
     let mut result = json!({"items":items,"pagination":pagination,"scope":resource_scope,"regex":regex,
-        "case_sensitive":sensitive,"offset":offset,"limit":limit,"scanned_classes":scanned_classes,
+        "case_sensitive":sensitive,"offset":offset,"source_offset":source_offset,
+        "started_from_beginning":started_from_beginning,"limit":limit,"scanned_classes":scanned_classes,
         "total_classes":classes.len(),"scanned_resources":scanned_resources,"total_resources":resources.len(),
         "skipped_binary_resources":skipped_binary,"truncated_resources":truncated_resources,
         "page_status":page_status(items.is_empty(),more,error_count>0),"errors":errors,

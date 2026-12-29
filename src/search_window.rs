@@ -2,6 +2,7 @@
 use crate::search::{SearchHit, SearchQuery, SearchSummary, SearchUpdate};
 use crate::settings::{DEFAULT_MAX_RESULTS, MAX_RESULTS_RANGE, SearchPreferences};
 use eframe::egui;
+use rdx::analysis_coverage::CoverageStatus;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -82,6 +83,8 @@ pub struct SearchWindow {
     base_skipped: usize,
     /// Time spent by the stopped scans a continuation builds on.
     elapsed: Duration,
+    /// Coverage classification of the last finished search, if any.
+    coverage: Option<CoverageStatus>,
 }
 
 impl Default for SearchWindow {
@@ -122,6 +125,7 @@ impl Default for SearchWindow {
             base_hits: 0,
             base_skipped: 0,
             elapsed: Duration::ZERO,
+            coverage: None,
         }
     }
 }
@@ -253,6 +257,7 @@ impl SearchWindow {
         self.base_hits = 0;
         self.base_skipped = 0;
         self.elapsed = Duration::ZERO;
+        self.coverage = None;
         self.status = "Starting search…".into();
     }
 
@@ -298,6 +303,7 @@ impl SearchWindow {
         self.base_hits = 0;
         self.base_skipped = 0;
         self.elapsed = Duration::ZERO;
+        self.coverage = None;
         self.status = IDLE_STATUS.into();
     }
 
@@ -343,6 +349,18 @@ impl SearchWindow {
         if let Some(started) = self.started_at.take() {
             self.elapsed += started.elapsed();
         }
+        // A continuation keeps the errors of the scan it continues.
+        self.errors.extend(summary.errors);
+        let coverage = if summary.cancelled {
+            CoverageStatus::Cancelled
+        } else if self.limited {
+            CoverageStatus::BudgetLimited
+        } else if self.skipped > 0 || !self.errors.is_empty() {
+            CoverageStatus::Partial
+        } else {
+            CoverageStatus::Complete
+        };
+        self.coverage = Some(coverage);
         self.status = if self.limited {
             format!(
                 "Stopped at {} matches (limit) · {} skipped",
@@ -350,19 +368,15 @@ impl SearchWindow {
                 self.skipped
             )
         } else {
-            let state = if summary.cancelled {
-                "Cancelled — partial results"
-            } else if self.skipped > 0 {
-                "Search complete — partial coverage"
-            } else {
-                "Search complete"
+            let state = match coverage {
+                CoverageStatus::Cancelled => "Cancelled — partial results",
+                CoverageStatus::Partial => "Search complete — partial coverage",
+                _ => "Search complete",
             };
             format!("{state}: {} matches · {} skipped", self.hits, self.skipped)
         };
         self.status
             .push_str(&format!(" · {:.2} s", self.elapsed.as_secs_f64()));
-        // A continuation keeps the errors of the scan it continues.
-        self.errors.extend(summary.errors);
         if !self.errors.is_empty() {
             self.status
                 .push_str(&format!(" · {} errors", self.errors.len()));
@@ -379,8 +393,14 @@ impl SearchWindow {
         self.changed_at = None;
         self.started_at = None;
         self.limited = false;
+        self.coverage = Some(CoverageStatus::Failed);
         self.status = format!("Search failed: {error}");
         self.errors = vec![error];
+    }
+
+    #[cfg(test)]
+    pub fn coverage_status(&self) -> Option<CoverageStatus> {
+        self.coverage
     }
 
     pub fn show(&mut self, ctx: &egui::Context, can_start: bool) -> SearchActions {
@@ -613,7 +633,30 @@ impl SearchWindow {
                         )),
                 );
             } else {
-                ui.label(&self.status);
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(cov) = self.coverage
+                        && !cov.is_complete()
+                    {
+                        let color = if cov == CoverageStatus::Failed {
+                            ui.visuals().error_fg_color
+                        } else {
+                            ui.visuals().warn_fg_color
+                        };
+                        ui.colored_label(color, format!("[{}]", cov.gui_label()));
+                    }
+                    ui.label(&self.status);
+                });
+                if self.results.is_empty()
+                    && let Some(cov) = self.coverage
+                    && !cov.is_complete()
+                {
+                    let color = if cov == CoverageStatus::Failed {
+                        ui.visuals().error_fg_color
+                    } else {
+                        ui.visuals().warn_fg_color
+                    };
+                    ui.colored_label(color, cov.empty_result_message("the search scope"));
+                }
             }
             if !self.errors.is_empty() {
                 egui::CollapsingHeader::new("Search errors").show(ui, |ui| {
@@ -832,6 +875,7 @@ impl SearchWindow {
                 self.hits = 0;
                 self.skipped = 0;
                 self.limited = false;
+                self.coverage = None;
                 self.status = if self.auto_search {
                     "Waiting to search updated query…".into()
                 } else {
@@ -1924,5 +1968,93 @@ mod tests {
         assert!(!actions.cancel);
         window.begin();
         assert!(window.preview_cache.is_empty());
+    }
+
+    #[test]
+    fn search_window_distinguishes_complete_partial_budget_cancelled_and_failed_zero_results() {
+        let mut window = SearchWindow {
+            visible: true,
+            ..Default::default()
+        };
+
+        // Complete zero-result
+        window.begin();
+        window.finish(SearchSummary {
+            scanned: 10,
+            total: 10,
+            hits: 0,
+            skipped: 0,
+            cancelled: false,
+            limited: false,
+            errors: vec![],
+            ..Default::default()
+        });
+        assert_eq!(window.coverage_status(), Some(CoverageStatus::Complete));
+        assert!(window.status.starts_with("Search complete:"));
+
+        // Partial (error without skipped) must NOT claim plain "Search complete:"
+        window.begin();
+        window.finish(SearchSummary {
+            scanned: 10,
+            total: 10,
+            hits: 0,
+            skipped: 0,
+            cancelled: false,
+            limited: false,
+            errors: vec!["decode error".into()],
+            ..Default::default()
+        });
+        assert_eq!(window.coverage_status(), Some(CoverageStatus::Partial));
+        assert!(window.status.contains("partial coverage"));
+
+        // Budget-limited
+        window.begin();
+        window.finish(SearchSummary {
+            scanned: 5,
+            total: 10,
+            hits: 100,
+            skipped: 0,
+            cancelled: false,
+            limited: true,
+            errors: vec![],
+            ..Default::default()
+        });
+        assert_eq!(
+            window.coverage_status(),
+            Some(CoverageStatus::BudgetLimited)
+        );
+
+        // Cancelled zero-result
+        window.begin();
+        window.finish(SearchSummary {
+            scanned: 3,
+            total: 10,
+            hits: 0,
+            skipped: 0,
+            cancelled: true,
+            limited: false,
+            errors: vec![],
+            ..Default::default()
+        });
+        assert_eq!(window.coverage_status(), Some(CoverageStatus::Cancelled));
+        let ctx = egui::Context::default();
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            window.show_contents(ctx, true);
+        });
+        let text: String = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("absence is not established"), "{text}");
+
+        // Failed
+        window.begin();
+        window.error("invalid regex".into());
+        assert_eq!(window.coverage_status(), Some(CoverageStatus::Failed));
     }
 }

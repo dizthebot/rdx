@@ -21,11 +21,16 @@ pub(super) fn call_graph(result: &mut Value, args: &Value) -> Result<()> {
     bound(result, args, requested(args)?)
 }
 
+fn attach_call_graph_coverage(result: &mut Value) {
+    crate::analysis_coverage::attach_mcp_coverage("get_call_graph", result);
+}
+
 pub(super) fn compact_page(result: &mut Value, budget: usize) -> Result<()> {
     result["response_byte_budget"] = json!(budget);
     if result.get("response_budget_limited").is_none() {
         result["response_budget_limited"] = json!(false);
     }
+    attach_call_graph_coverage(result);
     if serde_json::to_vec(result)?.len() <= budget {
         return Ok(());
     }
@@ -40,6 +45,7 @@ pub(super) fn compact_page(result: &mut Value, budget: usize) -> Result<()> {
         .context("Missing compact offset")?;
     result["has_more"] = json!(true);
     result["response_budget_limited"] = json!(true);
+    attach_call_graph_coverage(result);
     let mut array_bytes = vec![0];
     for (i, edge) in edges.iter().enumerate() {
         array_bytes.push(array_bytes[i] + serde_json::to_vec(edge)?.len() + usize::from(i > 0));
@@ -76,6 +82,7 @@ fn bound(result: &mut Value, args: &Value, budget: usize) -> Result<()> {
     result["response_byte_budget"] = json!(budget);
     result["response_budget_limited"] = json!(false);
     if result["projection"] == "call_sites" {
+        attach_call_graph_coverage(result);
         if serde_json::to_vec(result)?.len() <= budget {
             return Ok(());
         }
@@ -139,6 +146,7 @@ fn bound(result: &mut Value, args: &Value, budget: usize) -> Result<()> {
             result["constant_arguments_hash_scope"] = json!(
                 "Analyzed page before filtering and output trimming; source_hash identifies all matching raw records"
             );
+            attach_call_graph_coverage(result);
         }
     } else if result["projection"] == "graph" {
         let mut continuation = args.clone();
@@ -155,6 +163,7 @@ fn bound(result: &mut Value, args: &Value, budget: usize) -> Result<()> {
             continuation["method_id"] = result["method_id"].clone();
         }
         result["continuation"] = json!({"tool":"get_call_graph","arguments":continuation,"scope":"Enumerate complete relationships as call-site pages from offset zero; graph nodes and edges are a bounded overview"});
+        attach_call_graph_coverage(result);
         if serde_json::to_vec(result)?.len() <= budget {
             if result["truncated"] != true {
                 result.as_object_mut().unwrap().remove("continuation");
@@ -212,6 +221,7 @@ fn bound(result: &mut Value, args: &Value, budget: usize) -> Result<()> {
         if result["truncated"] != true {
             result.as_object_mut().unwrap().remove("continuation");
         }
+        attach_call_graph_coverage(result);
     }
     ensure!(
         serde_json::to_vec(result)?.len() <= budget,

@@ -161,12 +161,7 @@ impl Jobs {
             None
         } else {
             let instance_id = required(&args, "instance_id")?;
-            Some(
-                registrations()?
-                    .into_iter()
-                    .find(|entry| entry.instance_id == instance_id)
-                    .context("INSTANCE_NOT_FOUND")?,
-            )
+            Some(lookup_registration(instance_id)?)
         };
         let control = Arc::new(RequestControl::default());
         let worker_control = control.clone();
@@ -248,6 +243,10 @@ pub(super) fn tool_response(result: Result<Value>) -> Value {
                         detail["details"] = Value::Object(sub);
                     }
                 }
+            } else if let Some(avail) = error.downcast_ref::<AvailabilityError>() {
+                detail["code"] = json!(avail.code);
+                detail["availability_status"] = json!(avail.status);
+                detail["details"] = avail.details.clone();
             } else if let Some(empty) = error.downcast_ref::<exports::NoClasses>() {
                 detail["code"] = json!("NO_CLASSES");
                 detail["details"] = empty.details.clone();
@@ -261,6 +260,14 @@ pub(super) fn tool_response(result: Result<Value>) -> Value {
                     "possible_cause":"The gateway and GUI may be running different RDX builds.",
                     "action":"Compare gateway and GUI build identities with get_health; reopen the GUI and reconnect the MCP client using the same RDX build."
                 });
+            } else if format!("{error:#}").contains("CANCELLED") {
+                detail["code"] = json!("CANCELLED");
+                detail["analysis_coverage"] = crate::analysis_coverage::summary_json(
+                    crate::analysis_coverage::CoverageStatus::Cancelled,
+                    false,
+                    Some("operation cancelled before completion"),
+                    true,
+                );
             }
             let data = json!({"error":detail});
             let text = data.to_string();
