@@ -514,6 +514,9 @@ fn root_summary(method: &Value, index: usize, status: &str, item: &Value) -> Val
         "root_resolution":data["root_resolution"],
         "resolved_root_method_id":data["resolved_root_method_id"],
         "root_resolution_complete":data["root_resolution_complete"],
+        "root_body":data["root_body"],
+        "root_body_kind":data["root_body_kind"],
+        "root_body_available":data["root_body_available"],
         "scan_complete":data["scan_complete"], "depth_boundary_reached":data["depth_boundary_reached"],
         "semantic_edges_complete":data["semantic_edges"]["complete"],
         "next_offset":data["next_offset"], "error":item["error"]

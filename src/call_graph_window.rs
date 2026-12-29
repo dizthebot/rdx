@@ -1,5 +1,7 @@
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
-use rdx::call_graph::{CallGraph, Component, Direction, Edge, Expansion, Exposure, Node, owner};
+use rdx::call_graph::{
+    CallGraph, Component, Coverage, Direction, Edge, Expansion, Exposure, Node, owner,
+};
 use std::{
     collections::HashMap,
     sync::{
@@ -500,23 +502,24 @@ impl CallGraphWindow {
             }
             let coverage = &graph.coverage;
             let warn = ui.visuals().warn_fg_color;
-            let cov_status = if coverage.unresolved_root {
-                rdx::analysis_coverage::CoverageStatus::Unsupported
-            } else if coverage.limit_reached || coverage.budget_skips > 0 {
-                rdx::analysis_coverage::CoverageStatus::BudgetLimited
-            } else if coverage.undecodable_methods > 0
-                || coverage.skipped_methods > 0
-                || coverage.depth_boundary
-            {
-                rdx::analysis_coverage::CoverageStatus::Partial
-            } else {
-                rdx::analysis_coverage::CoverageStatus::Complete
-            };
+            let cov_status = classify_gui_coverage(graph.direction, coverage);
             if graph.edges.is_empty() && !cov_status.is_complete() {
                 ui.colored_label(warn, cov_status.empty_result_message("this call graph"));
             }
             if coverage.unresolved_root {
                 ui.colored_label(warn, "The selected declaration could not be resolved. Counts cover known references only.");
+            }
+            if matches!(graph.direction, Direction::Callees | Direction::Both)
+                && let Some(body_kind) = coverage.root_body_unavailable()
+            {
+                let msg = match body_kind {
+                    "not_loaded" => "Outgoing callees unavailable · root method body is not loaded in project DEX.",
+                    "abstract" => "Outgoing callees unavailable · root method is abstract (no DEX body).",
+                    "native" => "Outgoing callees unavailable · root method is native (no DEX body).",
+                    "undecodable" => "Outgoing callees unavailable · root method DEX body could not be decoded.",
+                    _ => "Outgoing callees unavailable · root method has no DEX code body.",
+                };
+                ui.colored_label(warn, msg);
             }
             if coverage.undecodable_methods > 0 {
                 ui.colored_label(warn, format!("Partial graph · {} method bodies could not be decoded.", coverage.undecodable_methods));
@@ -762,6 +765,33 @@ impl CallGraphWindow {
             ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
         }
         actions
+    }
+}
+
+/// Direction-aware coverage status for GUI call graphs, mirroring MCP
+/// `analysis_coverage::classify_call_graph_entry`.
+pub(crate) fn classify_gui_coverage(
+    direction: Direction,
+    coverage: &Coverage,
+) -> rdx::analysis_coverage::CoverageStatus {
+    let body_unavailable = coverage.root_body_unavailable();
+    let outgoing_missing =
+        matches!(direction, Direction::Callees | Direction::Both) && body_unavailable.is_some();
+    if coverage.unresolved_root
+        || (direction == Direction::Callees
+            && matches!(body_unavailable, Some(kind) if kind != "undecodable"))
+    {
+        rdx::analysis_coverage::CoverageStatus::Unsupported
+    } else if coverage.limit_reached || coverage.budget_skips > 0 {
+        rdx::analysis_coverage::CoverageStatus::BudgetLimited
+    } else if outgoing_missing
+        || coverage.undecodable_methods > 0
+        || coverage.skipped_methods > 0
+        || coverage.depth_boundary
+    {
+        rdx::analysis_coverage::CoverageStatus::Partial
+    } else {
+        rdx::analysis_coverage::CoverageStatus::Complete
     }
 }
 
@@ -1617,5 +1647,43 @@ mod tests {
         );
         let (actions, _) = frame(&mut window, vec![lbutton(reroot_pos, false)]);
         assert_eq!(actions.reroot_method.as_deref(), Some("app.Chain.m1()V"));
+    }
+
+    #[test]
+    fn gui_coverage_agrees_with_mcp_for_unavailable_root_bodies() {
+        use rdx::analysis_coverage::{CoverageStatus, classify_mcp_result};
+        for body_kind in [
+            "code",
+            "not_loaded",
+            "abstract",
+            "native",
+            "no_code",
+            "undecodable",
+        ] {
+            for direction in Direction::ALL {
+                let cov = Coverage {
+                    undecodable_methods: usize::from(body_kind == "undecodable"),
+                    root_body_kind: body_kind,
+                    ..Coverage::default()
+                };
+                let gui_status = classify_gui_coverage(direction, &cov);
+                let mcp = classify_mcp_result(
+                    "get_call_graph",
+                    &serde_json::json!({
+                        "direction": direction.as_str(),
+                        "projection": "call_sites",
+                        "call_sites": [],
+                        "root_resolution_complete": true,
+                        "root_body_kind": body_kind,
+                        "scan_complete": body_kind != "undecodable",
+                    }),
+                );
+                let mcp_status = CoverageStatus::parse(mcp["status"].as_str().unwrap()).unwrap();
+                assert_eq!(
+                    gui_status, mcp_status,
+                    "GUI/MCP coverage mismatch for direction={direction:?}, body_kind={body_kind}"
+                );
+            }
+        }
     }
 }

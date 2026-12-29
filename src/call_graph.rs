@@ -129,7 +129,21 @@ pub struct Coverage {
     pub limit_reached: bool,
     pub depth_boundary: bool,
     pub unresolved_root: bool,
+    /// Kind of root method body (`"code"`, `"abstract"`, `"native"`,
+    /// `"no_code"`, `"not_loaded"`, `"undecodable"`). Empty defaults to `"code"`.
+    pub root_body_kind: &'static str,
     pub expansion: Expansion,
+}
+
+impl Coverage {
+    /// Returns the specific unavailable body kind when the root method has no
+    /// decodable DEX instruction body, or `None` when the body is available.
+    pub fn root_body_unavailable(&self) -> Option<&'static str> {
+        match self.root_body_kind {
+            "" | "code" => None,
+            other => Some(other),
+        }
+    }
 }
 
 #[derive(Debug, Default)]

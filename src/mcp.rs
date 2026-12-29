@@ -1228,7 +1228,7 @@ fn page(items: Vec<Value>, args: &Value) -> Result<Value> {
     ensure!(offset <= items.len(), "Invalid offset");
     let end = offset.saturating_add(limit).min(items.len());
     Ok(
-        json!({"items":items[offset..end],"total":items.len(),"next_offset":(end<items.len()).then_some(end)}),
+        json!({"items":items[offset..end],"total":items.len(),"offset":offset,"next_offset":(end<items.len()).then_some(end)}),
     )
 }
 const MAX_TEXT_PAGE_CHARS: usize = 128000;
@@ -2285,13 +2285,43 @@ fn metadata(
     }
 }
 
-fn registrations_in(directory: &Path) -> Result<Vec<Registration>> {
-    registration_snapshot(directory).map(|(entries, _)| entries)
-}
 fn registration_snapshot(directory: &Path) -> Result<(Vec<Registration>, bool)> {
     let (entries, complete, _) = registration_snapshot_with_pruned(directory)?;
     Ok((entries, complete))
 }
+fn dead_lifecycle_event(record: &Registration) -> instance_registry::LifecycleRecord {
+    let availability = if record.instance_mode == InstanceMode::Headless {
+        "disconnected_gateway"
+    } else {
+        "closed_project"
+    };
+    instance_registry::LifecycleRecord {
+        instance_id: record.instance_id.clone(),
+        availability: availability.into(),
+        reason: "owner_process_exited".into(),
+        instance_mode: record.instance_mode.as_str().into(),
+        owner_pid: record.owner_pid,
+        timestamp_unix_ms: unix_ms(),
+    }
+}
+
+fn read_registration_file(path: &Path) -> Option<(Vec<u8>, Registration)> {
+    if !instance_registry::is_safe_regular_file(path) {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    if !file.metadata().is_ok_and(|m| m.len() <= 8192) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(8193).read_to_end(&mut bytes).ok()?;
+    let record = serde_json::from_slice::<Registration>(&bytes).ok()?;
+    if !record.address.ip().is_loopback() {
+        return None;
+    }
+    Some((bytes, record))
+}
+
 fn registration_snapshot_with_pruned(
     directory: &Path,
 ) -> Result<(
@@ -2300,7 +2330,7 @@ fn registration_snapshot_with_pruned(
     Vec<instance_registry::LifecycleRecord>,
 )> {
     let mut out = Vec::new();
-    let mut pruned = Vec::new();
+    let mut dead_candidates = Vec::new();
     let mut complete = true;
     for (index, entry) in fs::read_dir(directory)?.take(1025).enumerate() {
         if index == 1024 {
@@ -2311,46 +2341,68 @@ fn registration_snapshot_with_pruned(
         if path.extension().is_none_or(|x| x != "json") {
             continue;
         }
-        if let Ok(file) = File::open(&path)
-            && file.metadata().is_ok_and(|m| m.len() <= 8192)
-        {
-            let mut bytes = Vec::new();
-            if file.take(8193).read_to_end(&mut bytes).is_ok()
-                && let Ok(record) = serde_json::from_slice::<Registration>(&bytes)
-                && record.address.ip().is_loopback()
+        if let Some((bytes, record)) = read_registration_file(&path) {
+            if let Some(pid) = record.owner_pid
+                && instance_registry::is_owner_absent(Some(pid))
             {
-                if instance_registry::prune_if_dead(&path, &bytes, record.owner_pid) {
-                    let availability = if record.instance_mode == InstanceMode::Headless {
-                        "disconnected_gateway"
-                    } else {
-                        "closed_project"
-                    };
-                    let event = instance_registry::LifecycleRecord {
-                        instance_id: record.instance_id.clone(),
-                        availability: availability.into(),
-                        reason: "owner_process_exited".into(),
-                        instance_mode: record.instance_mode.as_str().into(),
-                        owner_pid: record.owner_pid,
-                        timestamp_unix_ms: unix_ms(),
-                    };
-                    instance_registry::record_lifecycle(directory, event.clone());
-                    if pruned.len() < 16 {
-                        pruned.push(event);
-                    }
-                } else {
-                    out.push(record);
-                }
+                let event = dead_lifecycle_event(&record);
+                dead_candidates.push(instance_registry::DeadRegistrationCandidate {
+                    path,
+                    original_bytes: bytes,
+                    owner_pid: pid,
+                    event,
+                });
+            } else {
+                out.push(record);
             }
         }
     }
+    let pruned = instance_registry::commit_pruned_batch(
+        directory,
+        &dead_candidates,
+        instance_registry::DISCOVERY_LOCK_WAIT,
+    );
     out.sort_by(|a, b| a.instance_id.cmp(&b.instance_id));
     Ok((out, complete, pruned))
 }
 
+fn is_safe_instance_filename(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 fn lookup_registration_in(directory: &Path, id: &str) -> Result<Registration> {
-    let entries = registrations_in(directory)?;
-    if let Some(entry) = entries.into_iter().find(|r| r.instance_id == id) {
-        return Ok(entry);
+    // Fast direct lookup avoids scanning unrelated registrations or blocking on
+    // `.lifecycle.lock` during latency-sensitive requests for healthy instances.
+    if is_safe_instance_filename(id) {
+        let path = directory.join(format!("{id}.json"));
+        if let Some((bytes, record)) = read_registration_file(&path)
+            && record.instance_id == id
+        {
+            if let Some(pid) = record.owner_pid
+                && instance_registry::is_owner_absent(Some(pid))
+            {
+                let event = dead_lifecycle_event(&record);
+                let candidate = instance_registry::DeadRegistrationCandidate {
+                    path,
+                    original_bytes: bytes,
+                    owner_pid: pid,
+                    event: event.clone(),
+                };
+                // Best-effort non-blocking commit; if contended, leave the file
+                // intact so lifecycle evidence is never lost and never stall.
+                let _ =
+                    instance_registry::commit_pruned_batch(directory, &[candidate], Duration::ZERO);
+                if event.availability == "disconnected_gateway" {
+                    return Err(AvailabilityError::disconnected_gateway(id, &event).into());
+                }
+                return Err(AvailabilityError::closed_project(id, &event).into());
+            }
+            return Ok(record);
+        }
     }
     if let Some(record) = instance_registry::lookup_lifecycle(directory, id) {
         if record.availability == "disconnected_gateway" {
@@ -6903,6 +6955,379 @@ mod tests {
             let detail = &resp["result"]["structuredContent"]["error"];
             assert_eq!(detail["code"], "CLOSED_PROJECT");
             assert_eq!(detail["details"]["reason"], expected_reason);
+        }
+    }
+
+    #[test]
+    fn review2_p1_missing_bodies_and_nonempty_continuation_pages_on_navigation_apk() {
+        let dir = TestDir::new();
+        let (_server, record, base) = start(&dir, "navigation.apk");
+
+        // P1.1: java.lang.Object.<init>()V has external_reference + not_loaded body.
+        // Outgoing callees MUST report unsupported, complete=false, complete_negative_valid=false.
+        for projection in ["call_sites", "compact"] {
+            let mut cg = base.clone();
+            cg["method_id"] = json!("java.lang.Object.<init>()V");
+            cg["direction"] = json!("callees");
+            cg["projection"] = json!(projection);
+            cg["depth"] = json!(1);
+            let res = remote(&record, "get_call_graph", &cg).unwrap();
+            assert_eq!(res["data"]["root_resolution"], "external_reference");
+            assert_eq!(res["data"]["root_body"], "not_loaded");
+            assert_eq!(res["data"]["root_body_kind"], "not_loaded");
+            assert_eq!(res["data"]["root_body_available"], false);
+            assert!(res["data"]["root_body_diagnostic"].is_string());
+            assert_eq!(
+                res["data"]["analysis_coverage"]["status"], "unsupported",
+                "callees {projection}: {}",
+                res["data"]["analysis_coverage"]
+            );
+            assert_eq!(res["data"]["analysis_coverage"]["complete"], false);
+            assert_eq!(
+                res["data"]["analysis_coverage"]["complete_negative_valid"],
+                false
+            );
+
+            // Same in get_call_graph_batch
+            let mut batch = base.clone();
+            batch["method_ids"] = json!(["java.lang.Object.<init>()V"]);
+            batch["direction"] = json!("callees");
+            batch["projection"] = json!(projection);
+            batch["depth"] = json!(1);
+            let bres = remote(&record, "get_call_graph_batch", &batch).unwrap();
+            assert_eq!(
+                bres["data"]["analysis_coverage"]["status"], "unsupported",
+                "batch callees {projection}: {}",
+                bres["data"]["analysis_coverage"]
+            );
+            assert_eq!(bres["data"]["analysis_coverage"]["complete"], false);
+            assert_eq!(
+                bres["data"]["analysis_coverage"]["complete_negative_valid"],
+                false
+            );
+        }
+
+        // Incoming callers of java.lang.Object.<init>()V remain valid & complete
+        // when not stopped by a depth boundary (root_body="not_loaded" does NOT
+        // invalidate incoming caller queries).
+        let mut callers = base.clone();
+        callers["method_id"] = json!("java.lang.Object.<init>()V");
+        callers["direction"] = json!("callers");
+        callers["projection"] = json!("call_sites");
+        callers["depth"] = json!(3);
+        let callers_res = remote(&record, "get_call_graph", &callers).unwrap();
+        assert_eq!(callers_res["data"]["root_body"], "not_loaded");
+        assert_eq!(callers_res["data"]["root_body_kind"], "not_loaded");
+        assert_eq!(callers_res["data"]["depth_boundary_reached"], false);
+        assert_eq!(
+            callers_res["data"]["analysis_coverage"]["status"],
+            "complete"
+        );
+        assert_eq!(callers_res["data"]["analysis_coverage"]["complete"], true);
+        assert!(callers_res["data"]["matching_total"].as_u64().unwrap() > 0);
+        assert_eq!(
+            callers_res["data"]["analysis_coverage"]["complete_negative_valid"],
+            false
+        );
+
+        // Bidirectional graph on java.lang.Object.<init>()V reports partial (callers scanned, callees unavailable).
+        let mut both = base.clone();
+        both["method_id"] = json!("java.lang.Object.<init>()V");
+        both["direction"] = json!("both");
+        both["projection"] = json!("call_sites");
+        both["depth"] = json!(1);
+        let both_res = remote(&record, "get_call_graph", &both).unwrap();
+        assert_eq!(both_res["data"]["analysis_coverage"]["status"], "partial");
+        assert_eq!(both_res["data"]["analysis_coverage"]["complete"], false);
+        assert_eq!(
+            both_res["data"]["analysis_coverage"]["complete_negative_valid"],
+            false
+        );
+
+        // P1.2 Example A: get_all_classes / get_methods_of_class / get_all_resource_file_names / search_classes_by_keyword
+        // preserve offset and never report complete=true on offset > 0 suffix pages.
+        let all_classes = remote(&record, "get_all_classes", &base).unwrap();
+        assert_eq!(all_classes["data"]["offset"], 0);
+        assert_eq!(all_classes["data"]["analysis_coverage"]["complete"], true);
+        assert_eq!(
+            all_classes["data"]["analysis_coverage"]["complete_negative_valid"],
+            false
+        );
+        let class_total = all_classes["data"]["total"].as_u64().unwrap();
+        assert!(class_total >= 3);
+
+        // First page, intermediate page, and suffix page on get_all_classes
+        for (offset, limit) in [(0u64, 1u64), (1, 1), (2, 100)] {
+            let mut q = base.clone();
+            q["offset"] = json!(offset);
+            q["limit"] = json!(limit);
+            let page = remote(&record, "get_all_classes", &q).unwrap();
+            assert_eq!(page["data"]["offset"], offset);
+            assert_eq!(
+                page["data"]["analysis_coverage"]["status"], "partial",
+                "offset={offset} limit={limit}: {}",
+                page["data"]["analysis_coverage"]
+            );
+            assert_eq!(page["data"]["analysis_coverage"]["complete"], false);
+            assert_eq!(page["data"]["analysis_coverage"]["page_complete"], true);
+            assert_eq!(
+                page["data"]["analysis_coverage"]["complete_negative_valid"],
+                false
+            );
+        }
+
+        // Verify suffix pages on get_methods_of_class, get_all_resource_file_names, search_classes_by_keyword
+        let first_class = all_classes["data"]["items"][0]["class_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut methods_q = base.clone();
+        methods_q["class_id"] = json!(first_class);
+        methods_q["offset"] = json!(1);
+        let methods_res = remote(&record, "get_methods_of_class", &methods_q).unwrap();
+        assert_eq!(methods_res["data"]["offset"], 1);
+        assert_eq!(methods_res["data"]["analysis_coverage"]["complete"], false);
+        assert_eq!(
+            methods_res["data"]["analysis_coverage"]["status"],
+            "partial"
+        );
+
+        let mut res_q = base.clone();
+        res_q["offset"] = json!(1);
+        let res_page = remote(&record, "get_all_resource_file_names", &res_q).unwrap();
+        assert_eq!(res_page["data"]["offset"], 1);
+        assert_eq!(res_page["data"]["analysis_coverage"]["complete"], false);
+        assert_eq!(res_page["data"]["analysis_coverage"]["status"], "partial");
+
+        let mut kw_q = base.clone();
+        kw_q["keyword"] = json!("sample");
+        kw_q["offset"] = json!(1);
+        let kw_page = remote(&record, "search_classes_by_keyword", &kw_q).unwrap();
+        assert_eq!(kw_page["data"]["offset"], 1);
+        assert_eq!(kw_page["data"]["analysis_coverage"]["complete"], false);
+        assert_eq!(kw_page["data"]["analysis_coverage"]["status"], "partial");
+
+        // P1.2 Example B: search_code(query="sample", mode="identifiers", search_mode="scan", limit=20)
+        // Page 1 (20 matches) and final nonempty continuation page (9 matches, total 29)
+        let mut id_q = base.clone();
+        id_q["query"] = json!("sample");
+        id_q["mode"] = json!("identifiers");
+        id_q["search_mode"] = json!("scan");
+        id_q["limit"] = json!(20);
+        let id_p1 = remote(&record, "search_code", &id_q).unwrap();
+        assert_eq!(id_p1["data"]["started_from_beginning"], true);
+        assert_eq!(id_p1["data"]["resumed_from_cursor"], false);
+        assert_eq!(id_p1["data"]["analysis_coverage"]["status"], "partial");
+        assert_eq!(id_p1["data"]["analysis_coverage"]["complete"], false);
+        assert_eq!(id_p1["data"]["analysis_coverage"]["page_complete"], true);
+        assert_eq!(
+            id_p1["data"]["analysis_coverage"]["cumulative_scan_complete"],
+            false
+        );
+        assert_eq!(
+            id_p1["data"]["analysis_coverage"]["complete_negative_valid"],
+            false
+        );
+        let cursor = id_p1["data"]["next_cursor"]
+            .as_str()
+            .expect("expected second page for sample identifier scan")
+            .to_owned();
+
+        id_q["resume_cursor"] = json!(cursor);
+        let id_p2 = remote(&record, "search_code", &id_q).unwrap();
+        assert_eq!(id_p2["data"]["started_from_beginning"], false);
+        assert_eq!(id_p2["data"]["resumed_from_cursor"], true);
+        assert!(
+            !id_p2["data"]["items"].as_array().unwrap().is_empty(),
+            "expected nonempty final continuation page"
+        );
+        assert_eq!(id_p2["data"]["analysis_coverage"]["status"], "partial");
+        assert_eq!(id_p2["data"]["analysis_coverage"]["complete"], false);
+        assert_eq!(id_p2["data"]["analysis_coverage"]["page_complete"], true);
+        assert_eq!(
+            id_p2["data"]["analysis_coverage"]["cumulative_scan_complete"],
+            true
+        );
+        assert_eq!(
+            id_p2["data"]["analysis_coverage"]["complete_negative_valid"],
+            false
+        );
+
+        // P1.2: search_class_source / search_method_source with limit=1 hitting hit_limit -> budget_limited
+        let mut cs_q = base.clone();
+        cs_q["class_id"] = json!(first_class);
+        cs_q["query"] = json!(".");
+        cs_q["regex"] = json!(true);
+        cs_q["limit"] = json!(1);
+        let cs_res = remote(&record, "search_class_source", &cs_q).unwrap();
+        assert_eq!(cs_res["data"]["page_boundary"], "hit_limit");
+        assert_eq!(
+            cs_res["data"]["analysis_coverage"]["status"],
+            "budget_limited"
+        );
+        assert_eq!(cs_res["data"]["analysis_coverage"]["complete"], false);
+        assert_eq!(cs_res["data"]["analysis_coverage"]["page_complete"], false);
+        assert_eq!(
+            cs_res["data"]["analysis_coverage"]["complete_negative_valid"],
+            false
+        );
+
+        let mut all_methods_q = base.clone();
+        all_methods_q["class_id"] = json!(first_class);
+        let all_methods = remote(&record, "get_methods_of_class", &all_methods_q).unwrap();
+        let first_method = all_methods["data"]["items"][0]["method_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut ms_q = base.clone();
+        ms_q["method_id"] = json!(first_method);
+        ms_q["query"] = json!(".");
+        ms_q["regex"] = json!(true);
+        ms_q["limit"] = json!(1);
+        let ms_res = remote(&record, "search_method_source", &ms_q).unwrap();
+        assert_eq!(ms_res["data"]["page_boundary"], "hit_limit");
+        assert_eq!(
+            ms_res["data"]["analysis_coverage"]["status"],
+            "budget_limited"
+        );
+        assert_eq!(ms_res["data"]["analysis_coverage"]["complete"], false);
+        assert_eq!(ms_res["data"]["analysis_coverage"]["page_complete"], false);
+        assert_eq!(
+            ms_res["data"]["analysis_coverage"]["complete_negative_valid"],
+            false
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review2_p2_lifecycle_lock_contention_no_cumulative_delay_and_no_lost_records() {
+        for stale_count in [1usize, 2, 10, 50] {
+            let dir = TestDir::new();
+            let (_healthy_server, healthy_record, _) = start(&dir, "hello.apk");
+
+            // Spawn one short-lived exited process to obtain a confirmed-dead PID.
+            let mut exited = std::process::Command::new("/bin/sh")
+                .args(["-c", "exit 0"])
+                .spawn()
+                .unwrap();
+            let dead_pid = exited.id();
+            exited.wait().unwrap();
+
+            // Create `stale_count` dead registrations in the isolated directory.
+            let mut stale_ids = Vec::with_capacity(stale_count);
+            for i in 0..stale_count {
+                let id = format!("{stale_count:04x}{i:060x}");
+                let rec = Registration {
+                    instance_id: id.clone(),
+                    address: "127.0.0.1:1".parse().unwrap(),
+                    token: "dead-token".into(),
+                    owner_pid: Some(dead_pid),
+                    instance_mode: if i.is_multiple_of(2) {
+                        InstanceMode::Headless
+                    } else {
+                        InstanceMode::Gui
+                    },
+                    apk_path: None,
+                    registered_at_unix_ms: Some(unix_ms()),
+                };
+                fs::write(
+                    dir.0.join(format!("{id}.json")),
+                    serde_json::to_vec(&rec).unwrap(),
+                )
+                .unwrap();
+                stale_ids.push(id);
+            }
+
+            // Hold an exclusive OS lock on `.lifecycle.lock`.
+            let lock_file = fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(dir.0.join(".lifecycle.lock"))
+                .unwrap();
+            lock_file.lock().unwrap();
+
+            // 1. Healthy-instance lookup + get_instance_info must remain fast (no lock wait!).
+            let t_lookup = std::time::Instant::now();
+            let looked_up = lookup_registration_in(&dir.0, &healthy_record.instance_id).unwrap();
+            let info = remote(&looked_up, "get_instance_info", &json!({})).unwrap();
+            let lookup_ms = t_lookup.elapsed().as_millis();
+            assert_eq!(info["instance_id"], healthy_record.instance_id);
+            assert!(
+                lookup_ms < 250,
+                "healthy lookup under contention (stale={stale_count}) took {lookup_ms}ms"
+            );
+
+            // 2. Discovery snapshot under contention must use ONE bounded wait (not 2s * N)
+            //    and must NOT delete stale registrations while lock is held.
+            let t_disc = std::time::Instant::now();
+            let (active, _complete, pruned) = registration_snapshot_with_pruned(&dir.0).unwrap();
+            let disc_ms = t_disc.elapsed().as_millis();
+            assert_eq!(active.len(), 1);
+            assert_eq!(active[0].instance_id, healthy_record.instance_id);
+            assert!(
+                pruned.is_empty(),
+                "must not claim pruned while lifecycle lock is held"
+            );
+            assert!(
+                disc_ms < 400,
+                "discovery under contention (stale={stale_count}) took {disc_ms}ms (expected single bounded wait)"
+            );
+            for id in &stale_ids {
+                assert!(
+                    dir.0.join(format!("{id}.json")).exists(),
+                    "stale registration {id} must be preserved under lock contention"
+                );
+                // Direct lookup of stale ID while contended still classifies accurately (never UNKNOWN_INSTANCE).
+                let err = lookup_registration_in(&dir.0, id).unwrap_err();
+                let resp = gateway::tool_response(Err(err));
+                let code = resp["result"]["structuredContent"]["error"]["code"]
+                    .as_str()
+                    .unwrap();
+                assert!(
+                    matches!(code, "CLOSED_PROJECT" | "DISCONNECTED_GATEWAY"),
+                    "stale={stale_count} id={id} returned {code} instead of CLOSED_PROJECT/DISCONNECTED_GATEWAY"
+                );
+            }
+
+            // 3. Release `.lifecycle.lock` -> next discovery batches all stale records in ONE transaction.
+            lock_file.unlock().unwrap();
+            drop(lock_file);
+
+            let t_recover = std::time::Instant::now();
+            let (active_after, _, pruned_after) =
+                registration_snapshot_with_pruned(&dir.0).unwrap();
+            let recover_ms = t_recover.elapsed().as_millis();
+            assert_eq!(active_after.len(), 1);
+            assert_eq!(active_after[0].instance_id, healthy_record.instance_id);
+            assert_eq!(pruned_after.len(), stale_count.min(16));
+            for id in &stale_ids {
+                assert!(
+                    !dir.0.join(format!("{id}.json")).exists(),
+                    "stale registration {id} should be removed after batch commit"
+                );
+                let err = lookup_registration_in(&dir.0, id).unwrap_err();
+                let resp = gateway::tool_response(Err(err));
+                let code = resp["result"]["structuredContent"]["error"]["code"]
+                    .as_str()
+                    .unwrap();
+                assert!(
+                    matches!(code, "CLOSED_PROJECT" | "DISCONNECTED_GATEWAY"),
+                    "post-recovery lookup for {id} lost lifecycle record: {code}"
+                );
+            }
+            // Healthy instance remains completely intact and responsive.
+            assert!(
+                dir.0
+                    .join(format!("{}.json", healthy_record.instance_id))
+                    .exists()
+            );
+            let info_after = remote(&healthy_record, "get_instance_info", &json!({})).unwrap();
+            assert_eq!(info_after["instance_id"], healthy_record.instance_id);
+            eprintln!(
+                "P2.1 contention stale={stale_count}: healthy_lookup={lookup_ms}ms, contended_discovery={disc_ms}ms, uncontended_batch_commit={recover_ms}ms"
+            );
         }
     }
 }

@@ -427,6 +427,37 @@ impl<'a> Catalog<'a> {
         }
     }
 
+    /// Detailed body availability for a declaration, distinguishing abstract,
+    /// native, missing/unloaded, and undecodable DEX bodies.
+    fn body_kind(&self, method: &str, cancel: &AtomicBool) -> Result<&'static str> {
+        let Some(position) = self.method_position(method) else {
+            return Ok("not_loaded");
+        };
+        let Some(class) = owner(method).and_then(|name| self.class(name)) else {
+            return Ok("not_loaded");
+        };
+        let Some(declared) = class.methods.get(position) else {
+            return Ok("not_loaded");
+        };
+        if declared.code.is_none() {
+            // DEX method access flags: ACC_ABSTRACT = 0x0400, ACC_NATIVE = 0x0100.
+            if declared.access_flags & 0x0400 != 0 {
+                return Ok("abstract");
+            }
+            if declared.access_flags & 0x0100 != 0 {
+                return Ok("native");
+            }
+            return Ok("no_code");
+        }
+        match native_xrefs::method_sites(class, declared, cancel) {
+            Ok(_) => Ok("code"),
+            Err(_) => {
+                check_cancel(cancel)?;
+                Ok("undecodable")
+            }
+        }
+    }
+
     fn component(&self, method: &str) -> Option<Component> {
         owner(method).and_then(|name| component(name.into(), |n| self.parent(n)))
     }
@@ -651,6 +682,7 @@ fn graph_cached_catalog(
         }
     };
     let traversal = traverse(&catalog, &normalized, &options, cancel, provided)?;
+    let root_body_kind = catalog.body_kind(&traversal.root_key, cancel)?;
     let mut graph =
         project_graph(&catalog, &traversal, &traversal.root_key, &options, cancel)?.graph;
     graph.coverage = Coverage {
@@ -660,6 +692,7 @@ fn graph_cached_catalog(
         limit_reached: graph.truncated,
         depth_boundary: traversal.depths.values().any(|&d| d == depth),
         unresolved_root: status.starts_with("unresolved_"),
+        root_body_kind,
         expansion,
     };
     graph.truncated |=
@@ -1758,8 +1791,12 @@ fn query_catalog_with_sites(
     let boundary = t.depths.values().any(|&depth| depth == options.depth);
     let filters = json!({"package_prefix":&options.package_prefix,"class_name":&options.class_name,"annotation":options.annotation,
         "component_type":options.component_type.map(|c| c.label().to_ascii_lowercase())});
+    let root_body = catalog.body_state(root_key);
+    let root_body_kind = catalog.body_kind(root_key, cancel)?;
+    let root_body_available = root_body_kind == "code";
     let metadata = json!({
-        "root_method_id":root,"resolved_root_method_id":root_key,"root_body":catalog.body_state(root_key),
+        "root_method_id":root,"resolved_root_method_id":root_key,"root_body":root_body,
+        "root_body_kind":root_body_kind,"root_body_available":root_body_available,
         "root_resolution":root_resolution,"root_resolution_complete":!root_resolution.starts_with("unresolved_"),
         "direction":options.direction,"depth":options.depth,"direct_only":options.direct_only,
         "projection":options.projection,"filters":filters,"depth_boundary_reached":boundary,
@@ -1790,6 +1827,26 @@ fn query_catalog_with_sites(
         result["root_resolution_note"] = json!(
             "method_id names an inherited member that its class does not declare. Traversal uses the declaring ancestor resolved_root_method_id, so callers include invokes naming any class that resolves to that declaration."
         );
+    }
+    if matches!(options.direction, "callees" | "both") && !root_body_available {
+        let detail = match root_body_kind {
+            "not_loaded" => {
+                "The root method implementation is not loaded in project DEX; outgoing callees cannot be examined and zero outgoing calls do not establish absence."
+            }
+            "abstract" => {
+                "The root method is abstract and has no DEX code body; outgoing callees cannot be examined and zero outgoing calls do not establish absence."
+            }
+            "native" => {
+                "The root method is native and has no DEX code body; outgoing callees cannot be examined and zero outgoing calls do not establish absence."
+            }
+            "undecodable" => {
+                "The root method's DEX code body could not be decoded; outgoing callees could not be examined and zero outgoing calls do not establish absence."
+            }
+            _ => {
+                "The root method has no DEX code body; outgoing callees cannot be examined and zero outgoing calls do not establish absence."
+            }
+        };
+        result["root_body_diagnostic"] = json!(detail);
     }
     if matches!(options.projection, "call_sites" | "compact") {
         let compact = options.projection == "compact";
@@ -4242,5 +4299,83 @@ mod tests {
         )
         .unwrap();
         assert_eq!(act_graph.nodes.len(), 1);
+    }
+
+    #[test]
+    fn body_kind_distinguishes_abstract_native_missing_and_undecodable_bodies() {
+        let mut kinds = class(
+            "sample.Kinds",
+            None,
+            vec![
+                ("abs", vec![], vec![]),
+                ("nat", vec![], vec![]),
+                ("bad", vec![], vec![]),
+            ],
+        );
+        // 1. abstract method (ACC_ABSTRACT = 0x0400, no code)
+        kinds.methods[0].access_flags = 0x0401;
+        kinds.methods[0].code = None;
+        // 2. native method (ACC_NATIVE = 0x0100, no code)
+        kinds.methods[1].access_flags = 0x0101;
+        kinds.methods[1].code = None;
+        // 3. undecodable method (code with truncated invoke-virtual at end of buffer)
+        kinds.methods[2].code.as_mut().unwrap().instructions = vec![0x6e00];
+        let classes = [kinds];
+        let cancel = AtomicBool::new(false);
+        let cache = Cache::default();
+
+        for (selector, expected_kind, expected_callees_status) in [
+            ("sample.Kinds.abs()V", "abstract", "unsupported"),
+            ("sample.Kinds.nat()V", "native", "unsupported"),
+            ("sample.Kinds.bad()V", "undecodable", "partial"),
+        ] {
+            let mut callees = query_cached_catalog(
+                Catalog::new(&classes, &cancel).unwrap(),
+                selector,
+                &json!({"direction": "callees", "projection": "call_sites", "depth": 1}),
+                &cancel,
+                &cache,
+            )
+            .unwrap();
+            assert_eq!(callees["root_body_kind"], expected_kind);
+            assert_eq!(callees["root_body_available"], false);
+            assert!(callees["root_body_diagnostic"].is_string());
+            crate::analysis_coverage::attach_mcp_coverage("get_call_graph", &mut callees);
+            assert_eq!(
+                callees["analysis_coverage"]["status"],
+                expected_callees_status
+            );
+            assert_eq!(callees["analysis_coverage"]["complete"], false);
+            assert_eq!(
+                callees["analysis_coverage"]["complete_negative_valid"],
+                false
+            );
+
+            let mut both = query_cached_catalog(
+                Catalog::new(&classes, &cancel).unwrap(),
+                selector,
+                &json!({"direction": "both", "projection": "call_sites", "depth": 1}),
+                &cancel,
+                &cache,
+            )
+            .unwrap();
+            crate::analysis_coverage::attach_mcp_coverage("get_call_graph", &mut both);
+            assert_eq!(both["analysis_coverage"]["status"], "partial");
+            assert_eq!(both["analysis_coverage"]["complete"], false);
+            assert_eq!(both["analysis_coverage"]["complete_negative_valid"], false);
+
+            let graph = graph_cached_catalog(
+                Catalog::new(&classes, &cancel).unwrap(),
+                selector,
+                1,
+                Direction::Callees,
+                false,
+                &cancel,
+                &cache,
+            )
+            .unwrap();
+            assert_eq!(graph.coverage.root_body_kind, expected_kind);
+            assert_eq!(graph.coverage.root_body_unavailable(), Some(expected_kind));
+        }
     }
 }

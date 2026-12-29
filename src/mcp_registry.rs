@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
     io::{Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
 };
@@ -18,6 +18,47 @@ const LIFECYCLE_LOCK_NAME: &str = ".lifecycle.lock";
 const MAX_LIFECYCLE_RECORDS: usize = 64;
 const MAX_LIFECYCLE_BYTES: u64 = 64 * 1024;
 const LIFECYCLE_LOCK_WAIT: Duration = Duration::from_secs(2);
+pub(super) const DISCOVERY_LOCK_WAIT: Duration = Duration::from_millis(25);
+const MAX_PRUNED_REPORTED: usize = 16;
+
+#[cfg(windows)]
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(_meta: &fs::Metadata) -> bool {
+    false
+}
+
+fn is_safe_owned_regular(meta: &fs::Metadata) -> bool {
+    if !meta.file_type().is_file() || meta.file_type().is_symlink() || is_reparse_point(meta) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: `geteuid` is thread-safe and infallible.
+        if meta.uid() != unsafe { libc::geteuid() } {
+            return false;
+        }
+    }
+    true
+}
+
+pub(super) fn is_safe_regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| {
+        m.file_type().is_file() && !m.file_type().is_symlink() && !is_reparse_point(&m)
+    })
+}
+
+fn is_safe_directory(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| {
+        m.file_type().is_dir() && !m.file_type().is_symlink() && !is_reparse_point(&m)
+    })
+}
 
 struct HeldLifecycleLock(File);
 
@@ -27,9 +68,12 @@ impl Drop for HeldLifecycleLock {
     }
 }
 
-fn acquire_lifecycle_lock(directory: &Path) -> Option<HeldLifecycleLock> {
+fn acquire_lifecycle_lock(directory: &Path, wait_budget: Duration) -> Option<HeldLifecycleLock> {
+    if !is_safe_directory(directory) {
+        return None;
+    }
     let lock_path = directory.join(LIFECYCLE_LOCK_NAME);
-    if fs::symlink_metadata(&lock_path).is_ok_and(|m| !m.file_type().is_file()) {
+    if fs::symlink_metadata(&lock_path).is_ok_and(|m| !is_safe_owned_regular(&m)) {
         return None;
     }
     let mut options = OpenOptions::new();
@@ -41,18 +85,16 @@ fn acquire_lifecycle_lock(directory: &Path) -> Option<HeldLifecycleLock> {
     }
     let file = options.open(&lock_path).ok()?;
     let metadata = file.metadata().ok()?;
-    if !metadata.file_type().is_file() {
+    if !is_safe_owned_regular(&metadata) {
         return None;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        // SAFETY: `geteuid` is thread-safe and infallible.
-        if metadata.uid() != unsafe { libc::geteuid() } {
-            return None;
-        }
+    if wait_budget.is_zero() {
+        return match file.try_lock() {
+            Ok(()) => Some(HeldLifecycleLock(file)),
+            Err(_) => None,
+        };
     }
-    let deadline = Instant::now() + LIFECYCLE_LOCK_WAIT;
+    let deadline = Instant::now() + wait_budget;
     let mut backoff = Duration::from_millis(1);
     loop {
         match file.try_lock() {
@@ -79,6 +121,13 @@ pub(super) struct LifecycleRecord {
     #[serde(default)]
     pub(super) owner_pid: Option<u32>,
     pub(super) timestamp_unix_ms: u64,
+}
+
+pub(super) struct DeadRegistrationCandidate {
+    pub(super) path: PathBuf,
+    pub(super) original_bytes: Vec<u8>,
+    pub(super) owner_pid: u32,
+    pub(super) event: LifecycleRecord,
 }
 
 /// Write a registration file privately and atomically without overwriting an
@@ -136,7 +185,7 @@ pub(super) fn write_registration_atomic(path: &Path, bytes: &[u8]) -> anyhow::Re
 /// Remove a server's own registration file only if it is still a regular file
 /// with identical bytes, never disturbing a replacement registration.
 pub(super) fn remove_own(path: &Path, original: &[u8]) {
-    if !fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file()) {
+    if !is_safe_regular_file(path) {
         return;
     }
     if fs::read(path).is_ok_and(|bytes| bytes == original) {
@@ -146,7 +195,7 @@ pub(super) fn remove_own(path: &Path, original: &[u8]) {
 
 fn read_lifecycle_records(directory: &Path) -> Vec<LifecycleRecord> {
     let path = directory.join(LIFECYCLE_LOG_NAME);
-    if !fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
+    if !is_safe_regular_file(&path) {
         return Vec::new();
     }
     let Ok(file) = fs::File::open(&path) else {
@@ -165,25 +214,105 @@ fn read_lifecycle_records(directory: &Path) -> Vec<LifecycleRecord> {
         .collect()
 }
 
-/// Record a bounded, non-authoritative lifecycle transition for diagnostics.
-/// Coordinated across processes via a stable sibling OS lock file and published
-/// atomically into a hidden `.log` file so `.json` registration discovery is unaffected.
-pub(super) fn record_lifecycle(directory: &Path, record: LifecycleRecord) {
-    if !fs::symlink_metadata(directory).is_ok_and(|m| m.file_type().is_dir()) {
-        return;
+fn validate_replace_target(target: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if !is_safe_owned_regular(&meta) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "Refusing to replace non-regular, symlink, reparse-point, or foreign-owned lifecycle ledger",
+                ));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
     }
-    let Some(_lock) = acquire_lifecycle_lock(directory) else {
-        return;
-    };
+}
+
+/// Atomically replace `target` with `tmp` without ever deleting a valid `target`
+/// prior to replacement. If replacement fails, `target` remains intact and readable.
+#[cfg(not(windows))]
+fn replace_file_atomically(tmp: &Path, target: &Path) -> std::io::Result<()> {
+    validate_replace_target(target)?;
+    fs::rename(tmp, target)
+}
+
+#[cfg(windows)]
+fn replace_file_atomically(tmp: &Path, target: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(
+            lpExistingFileName: *const u16,
+            lpNewFileName: *const u16,
+            dwFlags: u32,
+        ) -> i32;
+    }
+
+    let tmp_wide: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
+    let target_wide: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut backoff = Duration::from_millis(2);
+    let max_attempts = 5;
+    for attempt in 0..max_attempts {
+        validate_replace_target(target)?;
+        // SAFETY: Both pointers are valid null-terminated UTF-16 buffers for this call.
+        let ok = unsafe {
+            MoveFileExW(
+                tmp_wide.as_ptr(),
+                target_wide.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        let transient = matches!(
+            err.raw_os_error(),
+            Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION | ERROR_ACCESS_DENIED)
+        );
+        if !transient || attempt + 1 == max_attempts {
+            return Err(err);
+        }
+        thread::sleep(backoff);
+        backoff = (backoff * 2).min(Duration::from_millis(20));
+    }
+    unreachable!()
+}
+
+fn write_lifecycle_records_locked<F>(
+    directory: &Path,
+    new_records: &[LifecycleRecord],
+    replace: F,
+) -> bool
+where
+    F: FnOnce(&Path, &Path) -> std::io::Result<()>,
+{
+    if new_records.is_empty() {
+        return true;
+    }
+    let target = directory.join(LIFECYCLE_LOG_NAME);
+    if validate_replace_target(&target).is_err() {
+        return false;
+    }
     let mut records = read_lifecycle_records(directory);
-    records.retain(|entry| entry.instance_id != record.instance_id);
-    records.push(record);
+    for record in new_records {
+        records.retain(|entry| entry.instance_id != record.instance_id);
+        records.push(record.clone());
+    }
     if records.len() > MAX_LIFECYCLE_RECORDS {
         let excess = records.len() - MAX_LIFECYCLE_RECORDS;
         records.drain(..excess);
     }
     let Ok(nonce) = super::random_id() else {
-        return;
+        return false;
     };
     let tmp = directory.join(format!(
         ".lifecycle.{}.{}.tmp",
@@ -207,30 +336,99 @@ pub(super) fn record_lifecycle(directory: &Path, record: LifecycleRecord) {
         }
         file.flush()
     })();
-    if written.is_ok() {
-        let target = directory.join(LIFECYCLE_LOG_NAME);
-        if fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
-            let _ = fs::remove_file(&tmp);
-            return;
-        }
-        if fs::rename(&tmp, &target).is_err() {
-            #[cfg(windows)]
-            {
-                if fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_file()) {
-                    let _ = fs::remove_file(&target);
-                }
-                if fs::rename(&tmp, &target).is_err() {
-                    let _ = fs::remove_file(&tmp);
-                }
-            }
-            #[cfg(not(windows))]
-            {
-                let _ = fs::remove_file(&tmp);
-            }
-        }
-    } else {
+    if written.is_err() {
         let _ = fs::remove_file(&tmp);
+        return false;
     }
+    if replace(&tmp, &target).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return false;
+    }
+    true
+}
+
+/// Record a batch of lifecycle transitions under one coordinated cross-process lock
+/// and one atomic ledger replacement. Returns `true` iff committed.
+pub(super) fn record_lifecycle_batch(
+    directory: &Path,
+    records: &[LifecycleRecord],
+    wait_budget: Duration,
+) -> bool {
+    if records.is_empty() {
+        return true;
+    }
+    let Some(_lock) = acquire_lifecycle_lock(directory, wait_budget) else {
+        return false;
+    };
+    write_lifecycle_records_locked(directory, records, replace_file_atomically)
+}
+
+/// Record a single lifecycle transition for explicit shutdown diagnostics.
+pub(super) fn record_lifecycle(directory: &Path, record: LifecycleRecord) {
+    let _ = record_lifecycle_batch(directory, &[record], LIFECYCLE_LOCK_WAIT);
+}
+
+pub(super) fn is_owner_absent(owner_pid: Option<u32>) -> bool {
+    owner_pid.is_some_and(process_is_absent)
+}
+
+fn verify_dead_candidate(candidate: &DeadRegistrationCandidate) -> bool {
+    process_is_absent(candidate.owner_pid)
+        && is_safe_regular_file(&candidate.path)
+        && fs::read(&candidate.path).is_ok_and(|bytes| bytes == candidate.original_bytes)
+        && process_is_absent(candidate.owner_pid)
+}
+
+fn commit_pruned_batch_with<F>(
+    directory: &Path,
+    candidates: &[DeadRegistrationCandidate],
+    wait_budget: Duration,
+    replace: F,
+) -> Vec<LifecycleRecord>
+where
+    F: FnOnce(&Path, &Path) -> std::io::Result<()>,
+{
+    if candidates.is_empty() || !is_safe_directory(directory) {
+        return Vec::new();
+    }
+    // Acquire the lifecycle lock ONCE for the entire batch. If contended,
+    // leave every stale registration file intact so lifecycle evidence is
+    // preserved for direct lookup and the next uncontended scan.
+    let Some(_lock) = acquire_lifecycle_lock(directory, wait_budget) else {
+        return Vec::new();
+    };
+    let verified: Vec<&DeadRegistrationCandidate> = candidates
+        .iter()
+        .filter(|c| verify_dead_candidate(c))
+        .collect();
+    if verified.is_empty() {
+        return Vec::new();
+    }
+    let events: Vec<LifecycleRecord> = verified.iter().map(|c| c.event.clone()).collect();
+    if !write_lifecycle_records_locked(directory, &events, replace) {
+        return Vec::new();
+    }
+    let mut pruned = Vec::new();
+    for candidate in verified {
+        if verify_dead_candidate(candidate)
+            && fs::remove_file(&candidate.path).is_ok()
+            && pruned.len() < MAX_PRUNED_REPORTED
+        {
+            pruned.push(candidate.event.clone());
+        }
+    }
+    pruned
+}
+
+/// Atomically record lifecycle events for a batch of confirmed-dead registrations
+/// under a single bounded lock acquisition, removing their `.json` files ONLY
+/// after the ledger commit succeeds.
+pub(super) fn commit_pruned_batch(
+    directory: &Path,
+    candidates: &[DeadRegistrationCandidate],
+    wait_budget: Duration,
+) -> Vec<LifecycleRecord> {
+    commit_pruned_batch_with(directory, candidates, wait_budget, replace_file_atomically)
 }
 
 pub(super) fn lookup_lifecycle(directory: &Path, instance_id: &str) -> Option<LifecycleRecord> {
@@ -256,6 +454,7 @@ pub(super) fn forget(path: &Path, original: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn prune_if_dead(path: &Path, original: &[u8], owner_pid: Option<u32>) -> bool {
     let Some(pid) = owner_pid else {
         // Older records do not contain process identity.
@@ -448,5 +647,176 @@ mod tests {
             );
             assert_eq!(fs::read(&outside).unwrap(), b"untouched");
         }
+    }
+
+    #[test]
+    fn lifecycle_replacement_failure_preserves_existing_ledger_and_cleans_temp() {
+        let directory = TestDir::new();
+        let initial = LifecycleRecord {
+            instance_id: "1".repeat(64),
+            availability: "closed_project".into(),
+            reason: "project_closed".into(),
+            instance_mode: "headless".into(),
+            owner_pid: Some(std::process::id()),
+            timestamp_unix_ms: 1000,
+        };
+        assert!(record_lifecycle_batch(
+            directory.path(),
+            std::slice::from_ref(&initial),
+            LIFECYCLE_LOCK_WAIT,
+        ));
+        let target = directory.path().join(LIFECYCLE_LOG_NAME);
+        let before_bytes = fs::read(&target).unwrap();
+
+        // Inject deterministic replacement failure (simulates Windows sharing violation / rename failure).
+        let second = LifecycleRecord {
+            instance_id: "2".repeat(64),
+            availability: "disconnected_gateway".into(),
+            reason: "owner_process_exited".into(),
+            instance_mode: "headless".into(),
+            owner_pid: Some(std::process::id()),
+            timestamp_unix_ms: 2000,
+        };
+        let committed = {
+            let _lock = acquire_lifecycle_lock(directory.path(), LIFECYCLE_LOCK_WAIT).unwrap();
+            write_lifecycle_records_locked(
+                directory.path(),
+                std::slice::from_ref(&second),
+                |_tmp, _dst| {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "simulated sharing violation during atomic replace",
+                    ))
+                },
+            )
+        };
+        assert!(!committed, "injected replacement failure must return false");
+
+        // Existing ledger must remain byte-for-byte identical and readable.
+        assert_eq!(fs::read(&target).unwrap(), before_bytes);
+        assert_eq!(
+            lookup_lifecycle(directory.path(), &initial.instance_id),
+            Some(initial.clone())
+        );
+        assert!(lookup_lifecycle(directory.path(), &second.instance_id).is_none());
+
+        // No temporary `.lifecycle.*.tmp` files leaked.
+        let leftover_tmps: Vec<_> = fs::read_dir(directory.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_tmps.is_empty(), "leaked temps: {leftover_tmps:?}");
+
+        // Subsequent normal write succeeds and preserves both records.
+        assert!(record_lifecycle_batch(
+            directory.path(),
+            std::slice::from_ref(&second),
+            LIFECYCLE_LOCK_WAIT,
+        ));
+        assert_eq!(
+            lookup_lifecycle(directory.path(), &initial.instance_id),
+            Some(initial)
+        );
+        assert_eq!(
+            lookup_lifecycle(directory.path(), &second.instance_id),
+            Some(second)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pruned_batch_replacement_failure_preserves_stale_registrations_and_ledger() {
+        let directory = TestDir::new();
+        let initial = LifecycleRecord {
+            instance_id: "3".repeat(64),
+            availability: "closed_project".into(),
+            reason: "gui_shutdown".into(),
+            instance_mode: "gui".into(),
+            owner_pid: Some(std::process::id()),
+            timestamp_unix_ms: 1000,
+        };
+        record_lifecycle(directory.path(), initial.clone());
+        let ledger_before = fs::read(directory.path().join(LIFECYCLE_LOG_NAME)).unwrap();
+
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let dead_pid = child.id();
+        child.wait().unwrap();
+
+        let stale_id = "4".repeat(64);
+        let stale_path = directory.path().join(format!("{stale_id}.json"));
+        let stale_bytes = b"{\"stale\":true}".to_vec();
+        fs::write(&stale_path, &stale_bytes).unwrap();
+        let candidate = DeadRegistrationCandidate {
+            path: stale_path.clone(),
+            original_bytes: stale_bytes.clone(),
+            owner_pid: dead_pid,
+            event: LifecycleRecord {
+                instance_id: stale_id.clone(),
+                availability: "closed_project".into(),
+                reason: "owner_process_exited".into(),
+                instance_mode: "gui".into(),
+                owner_pid: Some(dead_pid),
+                timestamp_unix_ms: 2000,
+            },
+        };
+
+        let pruned = commit_pruned_batch_with(
+            directory.path(),
+            std::slice::from_ref(&candidate),
+            DISCOVERY_LOCK_WAIT,
+            |_tmp, _dst| Err(std::io::Error::other("injected replace failure")),
+        );
+        assert!(pruned.is_empty());
+        // Stale registration file must be preserved when ledger commit failed.
+        assert_eq!(fs::read(&stale_path).unwrap(), stale_bytes);
+        // Existing ledger must remain untouched.
+        assert_eq!(
+            fs::read(directory.path().join(LIFECYCLE_LOG_NAME)).unwrap(),
+            ledger_before
+        );
+
+        // Once replacement succeeds, both ledger and stale cleanup complete cleanly.
+        let pruned_ok = commit_pruned_batch(
+            directory.path(),
+            std::slice::from_ref(&candidate),
+            DISCOVERY_LOCK_WAIT,
+        );
+        assert_eq!(pruned_ok.len(), 1);
+        assert!(!stale_path.exists());
+        assert!(lookup_lifecycle(directory.path(), &initial.instance_id).is_some());
+        assert!(lookup_lifecycle(directory.path(), &stale_id).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_target_ledger_is_never_replaced() {
+        let directory = TestDir::new();
+        let outside = directory.path().join("outside-ledger.txt");
+        fs::write(&outside, b"do not overwrite").unwrap();
+        std::os::unix::fs::symlink(&outside, directory.path().join(LIFECYCLE_LOG_NAME)).unwrap();
+        let ok = record_lifecycle_batch(
+            directory.path(),
+            &[LifecycleRecord {
+                instance_id: "5".repeat(64),
+                availability: "closed_project".into(),
+                reason: "project_closed".into(),
+                instance_mode: "gui".into(),
+                owner_pid: Some(std::process::id()),
+                timestamp_unix_ms: 1,
+            }],
+            LIFECYCLE_LOCK_WAIT,
+        );
+        assert!(!ok);
+        assert_eq!(fs::read(&outside).unwrap(), b"do not overwrite");
+        assert!(
+            fs::symlink_metadata(directory.path().join(LIFECYCLE_LOG_NAME))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
     }
 }
