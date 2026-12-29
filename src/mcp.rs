@@ -7488,6 +7488,11 @@ mod tests {
         let (active_after, _, _) = registration_snapshot_with_pruned(&dir.0).unwrap();
         assert!(active_after.is_empty());
 
+        let pending_log = dir.0.join(".lifecycle.pending.log");
+        assert!(
+            !pending_log.exists() || fs::metadata(&pending_log).is_ok_and(|m| m.len() == 0),
+            "pending log should drain cleanly"
+        );
         let pending_dir = dir.0.join(".lifecycle.pending");
         let remaining_evt = fs::read_dir(&pending_dir)
             .map(|rd| {
@@ -7496,7 +7501,10 @@ mod tests {
                     .count()
             })
             .unwrap_or(0);
-        assert_eq!(remaining_evt, 0, "pending spool should drain cleanly");
+        assert_eq!(
+            remaining_evt, 0,
+            "legacy pending spool should drain cleanly"
+        );
 
         let log_text = fs::read_to_string(dir.0.join(".lifecycle.log")).unwrap();
         for (id, expected_code, expected_cause) in &recorded {

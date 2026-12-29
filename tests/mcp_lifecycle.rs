@@ -499,6 +499,11 @@ fn explicit_close_project_under_long_lock_contention_survives_process_exit() {
         log_text.contains(&instance_id) && log_text.contains("project_closed"),
         "pending event was not folded into .lifecycle.log:\n{log_text}"
     );
+    let pending_log = mcp_dir.join(".lifecycle.pending.log");
+    assert!(
+        !pending_log.exists() || fs::metadata(&pending_log).is_ok_and(|m| m.len() == 0),
+        "pending log should be empty/removed after fold"
+    );
     let remaining_evt = fs::read_dir(mcp_dir.join(".lifecycle.pending"))
         .map(|rd| {
             rd.filter_map(Result::ok)
@@ -508,4 +513,173 @@ fn explicit_close_project_under_long_lock_contention_survives_process_exit() {
         .unwrap_or(0);
     assert_eq!(remaining_evt, 0, "pending spool should be empty after fold");
     eprintln!("P2.1 multi-process close_project under 2.2s lock contention: close_ms={close_ms}ms");
+}
+
+/// Review 4 P2.1: Six simultaneous OS processes closing projects across 14 rounds
+/// (84 closures total) while `.lifecycle.lock` is held exclusively must NEVER exceed
+/// 64 pending records, must preserve the newest 64 records, and must drain cleanly
+/// into `.lifecycle.log` once the primary lock is released.
+#[test]
+fn six_concurrent_processes_across_14_rounds_under_lock_never_exceed_64_pending() {
+    let home = tempfile::tempdir().unwrap();
+    let tmp_env = tempfile::tempdir().unwrap();
+    let home_path = home.path().to_path_buf();
+    let tmp_path = tmp_env.path().to_path_buf();
+    let mcp_dir = home_path.join(".rdx/mcp");
+    fs::create_dir_all(&mcp_dir).unwrap();
+    let apk = hello_apk();
+
+    // Hold `.lifecycle.lock` exclusively across all 14 rounds.
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(mcp_dir.join(".lifecycle.lock"))
+        .expect("open .lifecycle.lock");
+    lock_file.lock().expect("lock .lifecycle.lock");
+
+    let count_pending = |dir: &Path| -> Vec<Value> {
+        let mut records = Vec::new();
+        if let Ok(text) = fs::read_to_string(dir.join(".lifecycle.pending.log")) {
+            for line in text.lines() {
+                if let Ok(val) = serde_json::from_str::<Value>(line) {
+                    records.push(val);
+                }
+            }
+        }
+        if let Ok(rd) = fs::read_dir(dir.join(".lifecycle.pending")) {
+            for entry in rd.flatten() {
+                if entry.path().extension().is_some_and(|e| e == "evt")
+                    && let Ok(text) = fs::read_to_string(entry.path())
+                    && let Ok(val) = serde_json::from_str::<Value>(&text)
+                {
+                    records.push(val);
+                }
+            }
+        }
+        records
+    };
+
+    let mut max_observed = 0usize;
+    let mut round_ids: Vec<Vec<String>> = Vec::with_capacity(14);
+    for round in 0..14usize {
+        let barrier = Arc::new(Barrier::new(6));
+        let ids: Vec<String> = thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for worker in 0..6usize {
+                let b = barrier.clone();
+                let h = home_path.clone();
+                let t = tmp_path.clone();
+                let a = apk.clone();
+                handles.push(scope.spawn(move || {
+                    let t_str = t.to_string_lossy().into_owned();
+                    let mut gw = GatewayChild::spawn(&h, &[("TMPDIR", &t_str)], &[]);
+                    let (iid, pid) =
+                        gw.open_headless_and_wait(&a, &format!("p6x14-r{round}-w{worker}"));
+                    b.wait();
+                    let closed = gw.call(
+                        "close_project",
+                        json!({"instance_id": iid, "project_id": pid}),
+                    );
+                    assert_eq!(
+                        closed["isError"], false,
+                        "round {round} worker {worker} close_project failed: {closed}"
+                    );
+                    gw.disconnect();
+                    iid
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("worker panicked"))
+                .collect()
+        });
+        let pending = count_pending(&mcp_dir);
+        max_observed = max_observed.max(pending.len());
+        assert!(
+            pending.len() <= 64,
+            "round {round}: pending count {} exceeded 64!",
+            pending.len()
+        );
+        let expected_after_round = ((round + 1) * 6).min(64);
+        assert_eq!(
+            pending.len(),
+            expected_after_round,
+            "round {round}: expected {expected_after_round} pending records, got {}",
+            pending.len()
+        );
+        round_ids.push(ids);
+    }
+
+    assert_eq!(max_observed, 64, "max observed pending count must be 64");
+    let final_pending = count_pending(&mcp_dir);
+    assert_eq!(final_pending.len(), 64);
+
+    // Every single closure from the latest 10 full rounds (rounds 4..14 = 60 records) must be retained,
+    // and none of the oldest 3 full rounds (rounds 0..3 = 18 records) may remain.
+    let pending_ids: std::collections::HashSet<&str> = final_pending
+        .iter()
+        .filter_map(|v| v["instance_id"].as_str())
+        .collect();
+    for (r, ids) in round_ids.iter().enumerate().skip(4) {
+        for id in ids {
+            assert!(
+                pending_ids.contains(id.as_str()),
+                "newest round {r} record {id} missing from pending ledger"
+            );
+        }
+    }
+    for (r, ids) in round_ids.iter().enumerate().take(3) {
+        for id in ids {
+            assert!(
+                !pending_ids.contains(id.as_str()),
+                "oldest round {r} record {id} should have been evicted"
+            );
+        }
+    }
+
+    // Release `.lifecycle.lock` -> fresh gateway lookup drains all 64 pending records into `.lifecycle.log`.
+    lock_file.unlock().expect("unlock .lifecycle.lock");
+    drop(lock_file);
+
+    let t_str = tmp_path.to_string_lossy().into_owned();
+    let mut inspector = GatewayChild::spawn(&home_path, &[("TMPDIR", &t_str)], &[]);
+    let listed = inspector.call("list_instances", json!({}));
+    assert_eq!(listed["isError"], false);
+    assert!(
+        listed["structuredContent"]["items"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "pending records must never appear as live instances"
+    );
+    let expected_retained: Vec<String> = final_pending
+        .iter()
+        .map(|v| v["instance_id"].as_str().unwrap().to_owned())
+        .collect();
+    for id in &expected_retained {
+        let info = inspector.call("get_instance_info", json!({"instance_id": id}));
+        assert_eq!(info["isError"], true);
+        assert_eq!(
+            info["structuredContent"]["error"]["code"], "CLOSED_PROJECT",
+            "retained record {id} missing after drain: {info}"
+        );
+    }
+    inspector.disconnect();
+
+    assert!(
+        count_pending(&mcp_dir).is_empty(),
+        "pending ledger must be empty after drain"
+    );
+    let committed_text = fs::read_to_string(mcp_dir.join(".lifecycle.log")).unwrap();
+    let committed: Vec<Value> = committed_text
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    assert_eq!(committed.len(), 64);
+    eprintln!(
+        "Review 4 P2.1 (6x14 concurrent under lock): max_observed_pending={max_observed}, committed_after_drain={}",
+        committed.len()
+    );
 }
