@@ -20,6 +20,7 @@ const LIFECYCLE_PENDING_LOG_NAME: &str = ".lifecycle.pending.log";
 const LIFECYCLE_PENDING_LOCK_NAME: &str = ".lifecycle.pending.lock";
 const LIFECYCLE_OVERFLOW_PREFIX: &str = ".lifecycle.ovf.";
 const LIFECYCLE_OVERFLOW_SUFFIX: &str = ".evt";
+const OVERFLOW_SLOT_PREFIX: &str = ".lifecycle.ovf.slot.";
 /// Legacy pending spool directory kept read-only for backward compatibility during drain/lookup.
 const LIFECYCLE_PENDING_DIR: &str = ".lifecycle.pending";
 const MAX_LIFECYCLE_RECORDS: usize = 64;
@@ -139,10 +140,6 @@ fn is_overflow_event_name(name: &str) -> bool {
     name.starts_with(LIFECYCLE_OVERFLOW_PREFIX) && name.ends_with(LIFECYCLE_OVERFLOW_SUFFIX)
 }
 
-fn overflow_event_name(instance_id: &str) -> String {
-    format!("{LIFECYCLE_OVERFLOW_PREFIX}{instance_id}{LIFECYCLE_OVERFLOW_SUFFIX}")
-}
-
 fn collect_overflow_events(directory: &Path) -> Vec<(PathBuf, Vec<u8>, LifecycleRecord)> {
     if !is_safe_directory(directory) {
         return Vec::new();
@@ -151,7 +148,7 @@ fn collect_overflow_events(directory: &Path) -> Vec<(PathBuf, Vec<u8>, Lifecycle
         return Vec::new();
     };
     let mut out = Vec::new();
-    for entry in entries.take(1024).flatten() {
+    for entry in entries.flatten() {
         let file_name = entry.file_name();
         if !file_name.to_str().is_some_and(is_overflow_event_name) {
             continue;
@@ -167,20 +164,9 @@ fn collect_overflow_events(directory: &Path) -> Vec<(PathBuf, Vec<u8>, Lifecycle
     out
 }
 
-fn count_overflow_files(directory: &Path) -> usize {
-    let Ok(entries) = fs::read_dir(directory) else {
-        return MAX_LIFECYCLE_RECORDS;
-    };
-    entries
-        .take(1024)
-        .flatten()
-        .filter(|e| e.file_name().to_str().is_some_and(is_overflow_event_name))
-        .count()
-}
-
 fn has_overflow_events(directory: &Path) -> bool {
-    fs::read_dir(directory).ok().is_some_and(|it| {
-        it.take(1024).any(|entry| {
+    fs::read_dir(directory).ok().is_some_and(|mut it| {
+        it.any(|entry| {
             entry
                 .ok()
                 .and_then(|e| e.file_name().into_string().ok())
@@ -653,33 +639,35 @@ fn clear_pending_log_locked(directory: &Path) {
     }
 }
 
-/// Lock-free emergency overflow persistence used ONLY when both `.lifecycle.lock`
-/// and `.lifecycle.pending.lock` are simultaneously contended (or ledgers are
-/// temporarily unreadable). Writes one bounded `.lifecycle.ovf.<id>.evt` file
-/// atomically (never `.json`, no extra directory, no third lock, capped at
-/// `MAX_LIFECYCLE_RECORDS` overflow files without pre-evicting existing files).
-fn write_overflow_event_with<F>(directory: &Path, record: &LifecycleRecord, replace: F) -> bool
-where
-    F: FnOnce(&Path, &Path) -> std::io::Result<()>,
-{
+/// Both ledgers are busy or unreadable. Publish into a fixed set of slots so
+/// concurrent processes cannot all claim the last free place in the directory.
+fn write_overflow_event(directory: &Path, record: &LifecycleRecord) -> std::io::Result<()> {
     if !is_safe_event_id(&record.instance_id) || !is_safe_directory(directory) {
-        return false;
+        return Err(std::io::ErrorKind::InvalidInput.into());
     }
-    let name = overflow_event_name(&record.instance_id);
-    let target = directory.join(&name);
-    if validate_replace_target(&target).is_err() {
-        return false;
+    // Reserve room for earlier builds' per-instance files until they drain.
+    let mut slots = MAX_LIFECYCLE_RECORDS;
+    for entry in fs::read_dir(directory)? {
+        if entry?.file_name().to_str().is_some_and(|name| {
+            is_overflow_event_name(name) && !name.starts_with(OVERFLOW_SLOT_PREFIX)
+        }) {
+            slots = slots.saturating_sub(1);
+        }
     }
-    if !target.exists() && count_overflow_files(directory) >= MAX_LIFECYCLE_RECORDS {
-        return false;
+    let mut tmp = tempfile::NamedTempFile::new_in(directory)?;
+    serde_json::to_writer(&mut tmp, record)?;
+    tmp.flush()?;
+    for slot in 0..slots {
+        let target = directory.join(format!(
+            "{OVERFLOW_SLOT_PREFIX}{slot}{LIFECYCLE_OVERFLOW_SUFFIX}"
+        ));
+        match tmp.persist_noclobber(target) {
+            Ok(_) => return Ok(()),
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => tmp = e.file,
+            Err(e) => return Err(e.error),
+        }
     }
-    write_jsonl_atomic(
-        directory,
-        &name,
-        ".lifecycle.ovf",
-        std::slice::from_ref(record),
-        replace,
-    )
+    Err(std::io::Error::other("Lifecycle overflow is full"))
 }
 
 /// Synchronized pending-ledger write (acquires Level 2 `.lifecycle.pending.lock`
@@ -833,7 +821,7 @@ pub(super) fn record_lifecycle_batch(
 /// split across L1 (`.lifecycle.lock`) and L2 (`.lifecycle.pending.lock`) so dual
 /// lock contention never causes cumulative sequential timeouts. If both locks are
 /// contended (or ledgers are temporarily unreadable), persists atomically to a
-/// lock-free, 64-file-bounded `.lifecycle.ovf.<id>.evt` overflow record that
+/// lock-free, 64-file-bounded `.lifecycle.ovf.slot.<n>.evt` overflow record that
 /// survives immediate process exit and drains into `.lifecycle.log` on recovery.
 pub(super) fn record_lifecycle(directory: &Path, record: LifecycleRecord) {
     if !is_safe_directory(directory) {
@@ -852,7 +840,7 @@ pub(super) fn record_lifecycle(directory: &Path, record: LifecycleRecord) {
     if write_pending_event_with(directory, &record, remaining, replace_file_atomically) {
         return;
     }
-    let _ = write_overflow_event_with(directory, &record, replace_file_atomically);
+    let _ = write_overflow_event(directory, &record);
 }
 
 pub(super) fn is_owner_absent(owner_pid: Option<u32>) -> bool {
@@ -919,7 +907,7 @@ pub(super) fn commit_pruned_batch(
 }
 
 /// Single lock-free lookup pass reading strictly in reverse migration order:
-///   1. overflow (`.lifecycle.ovf.<id>.evt`) + legacy (`.lifecycle.pending/<id>.evt`)
+///   1. overflow (`.lifecycle.ovf.*.evt`) + legacy (`.lifecycle.pending/<id>.evt`)
 ///   2. pending ledger (`.lifecycle.pending.log`)
 ///   3. primary committed ledger (`.lifecycle.log`)
 ///
@@ -951,8 +939,7 @@ fn lookup_lifecycle_pass(
     };
 
     if is_safe_event_id(instance_id) {
-        let ovf_path = directory.join(overflow_event_name(instance_id));
-        if let Some((_, entry)) = read_legacy_pending_event_file(&ovf_path) {
+        for (_, _, entry) in collect_overflow_events(directory) {
             saw_pending = true;
             consider(entry, true);
         }
@@ -1903,18 +1890,7 @@ mod tests {
         );
 
         // Overflow files are `.evt` (never `.json`) and immediately visible to lookup while locked.
-        assert!(
-            directory
-                .path()
-                .join(overflow_event_name(&gui_rec.instance_id))
-                .is_file()
-        );
-        assert!(
-            directory
-                .path()
-                .join(overflow_event_name(&headless_rec.instance_id))
-                .is_file()
-        );
+        assert_eq!(collect_overflow_events(directory.path()).len(), 2);
         assert_eq!(
             lookup_lifecycle(directory.path(), &gui_rec.instance_id),
             Some(gui_rec.clone())
@@ -1940,6 +1916,58 @@ mod tests {
             lookup_lifecycle(directory.path(), &headless_rec.instance_id),
             Some(headless_rec)
         );
+    }
+
+    #[test]
+    fn simultaneous_overflow_writers_share_the_last_four_slots_without_overwriting() {
+        let directory = TestDir::new();
+        let dir = directory.path();
+        let event = |id: u64| LifecycleRecord {
+            instance_id: format!("{id:064x}"),
+            availability: "closed_project".into(),
+            reason: "project_closed".into(),
+            instance_mode: "headless".into(),
+            owner_pid: Some(std::process::id()),
+            timestamp_unix_ms: id,
+        };
+        // Include one old per-instance record in the same capacity budget.
+        let first = event(0);
+        let legacy = dir.join(format!(".lifecycle.ovf.{}.evt", first.instance_id));
+        fs::write(&legacy, serde_json::to_vec(&first).unwrap()).unwrap();
+        for id in 1..60 {
+            write_overflow_event(dir, &event(id)).unwrap();
+        }
+        let before = collect_overflow_events(dir);
+        assert_eq!(before.len(), 60);
+        let start = std::sync::Barrier::new(6);
+        let winners = thread::scope(|scope| {
+            let writers: Vec<_> = (60..66)
+                .map(|id| {
+                    let record = event(id);
+                    let barrier = &start;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        write_overflow_event(dir, &record).is_ok().then_some(record)
+                    })
+                })
+                .collect();
+            writers
+                .into_iter()
+                .filter_map(|t| t.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(winners.len(), 4);
+        assert!(write_overflow_event(dir, &event(66)).is_err());
+        assert_eq!(fs::read_dir(dir).unwrap().count(), MAX_LIFECYCLE_RECORDS);
+        for (path, bytes, _) in before {
+            assert_eq!(fs::read(path).unwrap(), bytes);
+        }
+        assert!(flush_pending_lifecycle(dir, EXPLICIT_CLOSE_LOCK_WAIT));
+        assert!(!has_overflow_events(dir));
+        let committed = read_lifecycle_records(dir);
+        assert_eq!(committed.len(), MAX_LIFECYCLE_RECORDS);
+        assert!(committed.contains(&first));
+        assert!(winners.iter().all(|r| committed.contains(r)));
     }
 
     #[test]
@@ -1985,11 +2013,7 @@ mod tests {
                     replace_file_atomically,
                 ));
             } else {
-                assert!(write_overflow_event_with(
-                    directory.path(),
-                    &target_rec,
-                    replace_file_atomically,
-                ));
+                write_overflow_event(directory.path(), &target_rec).unwrap();
             }
 
             let dir = directory.path().to_path_buf();

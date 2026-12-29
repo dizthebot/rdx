@@ -783,9 +783,13 @@ fn dual_lock_contention_close_project_preserves_record_within_budget_and_survive
         "overflow event was not drained into .lifecycle.log:\n{log_text}"
     );
     assert!(
-        !mcp_dir
-            .join(format!(".lifecycle.ovf.{instance_id}.evt"))
-            .exists(),
+        !fs::read_dir(&mcp_dir).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".lifecycle.ovf.")
+        }),
         "overflow file should be removed after drain"
     );
     eprintln!("Review 5 multi-process dual-lock close_project: close_ms={close_ms}ms");
