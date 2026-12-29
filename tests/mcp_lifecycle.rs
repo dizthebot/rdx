@@ -683,3 +683,110 @@ fn six_concurrent_processes_across_14_rounds_under_lock_never_exceed_64_pending(
         committed.len()
     );
 }
+
+/// Review 5 P2.3: Exact multi-process reproduction of holding BOTH `.lifecycle.lock`
+/// AND `.lifecycle.pending.lock` simultaneously during `close_project` followed by
+/// immediate process exit. Must stay within the ~100ms headless shutdown budget,
+/// preserve closure evidence without creating a live registration, and drain cleanly
+/// into `.lifecycle.log` once both locks are released.
+#[test]
+fn dual_lock_contention_close_project_preserves_record_within_budget_and_survives_exit() {
+    let home = tempfile::tempdir().unwrap();
+    let tmp_env = tempfile::tempdir().unwrap();
+    let tmp_str = tmp_env.path().to_string_lossy().into_owned();
+    let apk = hello_apk();
+    let mcp_dir = home.path().join(".rdx/mcp");
+
+    let mut gw = GatewayChild::spawn(home.path(), &[("TMPDIR", &tmp_str)], &[]);
+    let (instance_id, project_id) = gw.open_headless_and_wait(&apk, "dual-lock-close-1");
+
+    // Hold BOTH `.lifecycle.lock` AND `.lifecycle.pending.lock` exclusively.
+    let open_lock = |name: &str| {
+        let f = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(mcp_dir.join(name))
+            .unwrap_or_else(|e| panic!("open {name}: {e}"));
+        f.lock().unwrap_or_else(|e| panic!("lock {name}: {e}"));
+        f
+    };
+    let primary_lock = open_lock(".lifecycle.lock");
+    let pending_lock = open_lock(".lifecycle.pending.lock");
+
+    // Call close_project while BOTH locks are held.
+    let t_close = Instant::now();
+    let closed = gw.call(
+        "close_project",
+        json!({"instance_id": instance_id, "project_id": project_id}),
+    );
+    let close_ms = t_close.elapsed().as_millis();
+    assert_eq!(closed["isError"], false, "close_project failed: {closed}");
+    assert_eq!(closed["structuredContent"]["closed"], true);
+    assert!(
+        close_ms < 250,
+        "close_project under dual lock contention took {close_ms}ms (expected ~100ms total budget, not cumulative 350ms)"
+    );
+    assert!(
+        !mcp_dir.join(format!("{instance_id}.json")).exists(),
+        "registration .json must be removed on close_project"
+    );
+
+    // Overflow evidence must NEVER appear as a live registration.
+    let listed = gw.call("list_instances", json!({}));
+    assert_eq!(listed["isError"], false);
+    assert!(
+        listed["structuredContent"]["items"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "overflow evidence appeared as live registration: {listed}"
+    );
+
+    // Exit the closing process immediately while BOTH locks remain held.
+    gw.disconnect();
+
+    // Even while BOTH locks are still held, a fresh gateway reports CLOSED_PROJECT.
+    let mut locked_inspector = GatewayChild::spawn(home.path(), &[("TMPDIR", &tmp_str)], &[]);
+    let locked_info =
+        locked_inspector.call("get_instance_info", json!({"instance_id": instance_id}));
+    assert_eq!(locked_info["isError"], true);
+    assert_eq!(
+        locked_info["structuredContent"]["error"]["code"], "CLOSED_PROJECT",
+        "while both locks held: {locked_info}"
+    );
+    locked_inspector.disconnect();
+
+    // Release both locks -> fresh gateway reports CLOSED_PROJECT and drains overflow into `.lifecycle.log`.
+    pending_lock.unlock().expect("unlock pending lock");
+    drop(pending_lock);
+    primary_lock.unlock().expect("unlock primary lock");
+    drop(primary_lock);
+
+    let mut inspector = GatewayChild::spawn(home.path(), &[("TMPDIR", &tmp_str)], &[]);
+    let info = inspector.call("get_instance_info", json!({"instance_id": instance_id}));
+    assert_eq!(info["isError"], true);
+    assert_eq!(
+        info["structuredContent"]["error"]["code"], "CLOSED_PROJECT",
+        "after releasing both locks: {info}"
+    );
+    assert_eq!(
+        info["structuredContent"]["error"]["details"]["reason"], "project_closed",
+        "unexpected reason: {info}"
+    );
+    inspector.disconnect();
+
+    let log_text = fs::read_to_string(mcp_dir.join(".lifecycle.log")).expect("read .lifecycle.log");
+    assert!(
+        log_text.contains(&instance_id) && log_text.contains("project_closed"),
+        "overflow event was not drained into .lifecycle.log:\n{log_text}"
+    );
+    assert!(
+        !mcp_dir
+            .join(format!(".lifecycle.ovf.{instance_id}.evt"))
+            .exists(),
+        "overflow file should be removed after drain"
+    );
+    eprintln!("Review 5 multi-process dual-lock close_project: close_ms={close_ms}ms");
+}

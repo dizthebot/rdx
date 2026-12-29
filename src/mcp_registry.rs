@@ -18,15 +18,19 @@ const LIFECYCLE_LOG_NAME: &str = ".lifecycle.log";
 const LIFECYCLE_LOCK_NAME: &str = ".lifecycle.lock";
 const LIFECYCLE_PENDING_LOG_NAME: &str = ".lifecycle.pending.log";
 const LIFECYCLE_PENDING_LOCK_NAME: &str = ".lifecycle.pending.lock";
+const LIFECYCLE_OVERFLOW_PREFIX: &str = ".lifecycle.ovf.";
+const LIFECYCLE_OVERFLOW_SUFFIX: &str = ".evt";
 /// Legacy pending spool directory kept read-only for backward compatibility during drain/lookup.
 const LIFECYCLE_PENDING_DIR: &str = ".lifecycle.pending";
 const MAX_LIFECYCLE_RECORDS: usize = 64;
 const MAX_LIFECYCLE_BYTES: u64 = 64 * 1024;
 const MAX_PENDING_EVENT_BYTES: u64 = 4096;
+/// Total per-shutdown lock-wait budgets (split across primary + pending locks so
+/// dual contention never incurs cumulative sequential timeout penalties).
 const EXPLICIT_CLOSE_LOCK_WAIT: Duration = Duration::from_millis(100);
+const EXPLICIT_CLOSE_PRIMARY_WAIT: Duration = Duration::from_millis(70);
 const GUI_CLOSE_LOCK_WAIT: Duration = Duration::from_millis(25);
-const PENDING_LOCK_WAIT_HEADLESS: Duration = Duration::from_millis(250);
-const PENDING_LOCK_WAIT_GUI: Duration = Duration::from_millis(50);
+const GUI_CLOSE_PRIMARY_WAIT: Duration = Duration::from_millis(15);
 const PENDING_DRAIN_LOCK_WAIT: Duration = Duration::from_millis(25);
 pub(super) const DISCOVERY_LOCK_WAIT: Duration = Duration::from_millis(25);
 const MAX_PRUNED_REPORTED: usize = 16;
@@ -43,19 +47,25 @@ fn is_reparse_point(_meta: &fs::Metadata) -> bool {
     false
 }
 
-fn is_safe_owned_regular(meta: &fs::Metadata) -> bool {
-    if !meta.file_type().is_file() || meta.file_type().is_symlink() || is_reparse_point(meta) {
-        return false;
-    }
+fn is_owned_by_current_user(meta: &fs::Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         // SAFETY: `geteuid` is thread-safe and infallible.
-        if meta.uid() != unsafe { libc::geteuid() } {
-            return false;
-        }
+        meta.uid() == unsafe { libc::geteuid() }
     }
-    true
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        true
+    }
+}
+
+fn is_safe_owned_regular(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_file()
+        && !meta.file_type().is_symlink()
+        && !is_reparse_point(meta)
+        && is_owned_by_current_user(meta)
 }
 
 pub(super) fn is_safe_regular_file(path: &Path) -> bool {
@@ -72,18 +82,10 @@ fn is_safe_directory(path: &Path) -> bool {
 
 fn is_safe_owned_directory(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| {
-        if !m.file_type().is_dir() || m.file_type().is_symlink() || is_reparse_point(&m) {
-            return false;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            // SAFETY: `geteuid` is thread-safe and infallible.
-            if m.uid() != unsafe { libc::geteuid() } {
-                return false;
-            }
-        }
-        true
+        m.file_type().is_dir()
+            && !m.file_type().is_symlink()
+            && !is_reparse_point(&m)
+            && is_owned_by_current_user(&m)
     })
 }
 
@@ -133,17 +135,63 @@ fn collect_legacy_pending_events(directory: &Path) -> Vec<(PathBuf, Vec<u8>, Lif
     out
 }
 
-fn read_pending_log_records(directory: &Path) -> Vec<LifecycleRecord> {
-    read_lifecycle_file(&directory.join(LIFECYCLE_PENDING_LOG_NAME))
+fn is_overflow_event_name(name: &str) -> bool {
+    name.starts_with(LIFECYCLE_OVERFLOW_PREFIX) && name.ends_with(LIFECYCLE_OVERFLOW_SUFFIX)
 }
 
-fn has_pending_records(directory: &Path) -> bool {
-    let pending_log = directory.join(LIFECYCLE_PENDING_LOG_NAME);
-    if fs::symlink_metadata(&pending_log).is_ok_and(|m| is_safe_owned_regular(&m) && m.len() > 0) {
-        return true;
+fn overflow_event_name(instance_id: &str) -> String {
+    format!("{LIFECYCLE_OVERFLOW_PREFIX}{instance_id}{LIFECYCLE_OVERFLOW_SUFFIX}")
+}
+
+fn collect_overflow_events(directory: &Path) -> Vec<(PathBuf, Vec<u8>, LifecycleRecord)> {
+    if !is_safe_directory(directory) {
+        return Vec::new();
     }
+    let Ok(entries) = fs::read_dir(directory) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.take(1024).flatten() {
+        let file_name = entry.file_name();
+        if !file_name.to_str().is_some_and(is_overflow_event_name) {
+            continue;
+        }
+        let path = entry.path();
+        if let Some((bytes, record)) = read_legacy_pending_event_file(&path) {
+            out.push((path, bytes, record));
+            if out.len() >= MAX_LIFECYCLE_RECORDS * 2 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn count_overflow_files(directory: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return MAX_LIFECYCLE_RECORDS;
+    };
+    entries
+        .take(1024)
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(is_overflow_event_name))
+        .count()
+}
+
+fn has_overflow_events(directory: &Path) -> bool {
+    fs::read_dir(directory).ok().is_some_and(|it| {
+        it.take(1024).any(|entry| {
+            entry
+                .ok()
+                .and_then(|e| e.file_name().into_string().ok())
+                .is_some_and(|name| is_overflow_event_name(&name))
+        })
+    })
+}
+
+fn has_legacy_pending_events(directory: &Path) -> bool {
     let legacy_dir = directory.join(LIFECYCLE_PENDING_DIR);
-    if is_safe_owned_directory(&legacy_dir)
+    is_safe_owned_directory(&legacy_dir)
         && fs::read_dir(&legacy_dir).ok().is_some_and(|mut it| {
             it.any(|entry| {
                 entry
@@ -151,10 +199,22 @@ fn has_pending_records(directory: &Path) -> bool {
                     .is_some_and(|e| e.path().extension().is_some_and(|ext| ext == "evt"))
             })
         })
-    {
-        return true;
-    }
-    false
+}
+
+fn read_pending_log_records_strict(directory: &Path) -> std::io::Result<Vec<LifecycleRecord>> {
+    read_lifecycle_file_strict(&directory.join(LIFECYCLE_PENDING_LOG_NAME))
+}
+
+#[cfg(test)]
+fn read_pending_log_records(directory: &Path) -> Vec<LifecycleRecord> {
+    read_lifecycle_file_lossy(&directory.join(LIFECYCLE_PENDING_LOG_NAME)).0
+}
+
+fn has_pending_records(directory: &Path) -> bool {
+    let pending_log = directory.join(LIFECYCLE_PENDING_LOG_NAME);
+    let pending_nonempty =
+        fs::symlink_metadata(&pending_log).is_ok_and(|m| is_safe_owned_regular(&m) && m.len() > 0);
+    pending_nonempty || has_overflow_events(directory) || has_legacy_pending_events(directory)
 }
 
 /// Merge existing and incoming lifecycle records by `instance_id`, keeping the
@@ -371,15 +431,63 @@ pub(super) fn remove_own(path: &Path, original: &[u8]) {
     }
 }
 
-fn read_lifecycle_file(path: &Path) -> Vec<LifecycleRecord> {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return Vec::new();
+/// Strictly read a lifecycle ledger for mutation paths.
+/// Distinguishes a genuinely missing file (`Ok(Vec::new())`) from permission
+/// failures, unsafe file types, oversize files, I/O errors, or malformed JSONL
+/// (`Err(...)`) so callers NEVER overwrite existing history after a failed read.
+fn read_lifecycle_file_strict(path: &Path) -> std::io::Result<Vec<LifecycleRecord>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err),
     };
     if !is_safe_owned_regular(&meta) {
-        return Vec::new();
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Refusing to read non-regular, symlink, reparse-point, or foreign-owned lifecycle ledger",
+        ));
+    }
+    if meta.len() > MAX_LIFECYCLE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Lifecycle ledger exceeds maximum size bound",
+        ));
+    }
+    let file = fs::File::open(path)?;
+    let mut text = String::new();
+    file.take(MAX_LIFECYCLE_BYTES + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_LIFECYCLE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Lifecycle ledger exceeded maximum size bound during read",
+        ));
+    }
+    let mut records = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let record = serde_json::from_str::<LifecycleRecord>(line)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        records.push(record);
+    }
+    Ok(records)
+}
+
+/// Resilient read-only helper for diagnostic lookups. Returns `(records, had_io_error)`
+/// so transient filesystem errors never break lookups while still signaling retry eligibility.
+fn read_lifecycle_file_lossy(path: &Path) -> (Vec<LifecycleRecord>, bool) {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), false),
+        Err(_) => return (Vec::new(), true),
+    };
+    if !is_safe_owned_regular(&meta) {
+        return (Vec::new(), true);
     }
     let Ok(file) = fs::File::open(path) else {
-        return Vec::new();
+        return (Vec::new(), true);
     };
     let mut text = String::new();
     if file
@@ -387,15 +495,22 @@ fn read_lifecycle_file(path: &Path) -> Vec<LifecycleRecord> {
         .read_to_string(&mut text)
         .is_err()
     {
-        return Vec::new();
+        return (Vec::new(), true);
     }
-    text.lines()
+    let records = text
+        .lines()
         .filter_map(|line| serde_json::from_str::<LifecycleRecord>(line).ok())
-        .collect()
+        .collect();
+    (records, false)
 }
 
+fn read_lifecycle_records_strict(directory: &Path) -> std::io::Result<Vec<LifecycleRecord>> {
+    read_lifecycle_file_strict(&directory.join(LIFECYCLE_LOG_NAME))
+}
+
+#[cfg(test)]
 fn read_lifecycle_records(directory: &Path) -> Vec<LifecycleRecord> {
-    read_lifecycle_file(&directory.join(LIFECYCLE_LOG_NAME))
+    read_lifecycle_file_lossy(&directory.join(LIFECYCLE_LOG_NAME)).0
 }
 
 fn validate_replace_target(target: &Path) -> std::io::Result<()> {
@@ -538,11 +653,40 @@ fn clear_pending_log_locked(directory: &Path) {
     }
 }
 
+/// Lock-free emergency overflow persistence used ONLY when both `.lifecycle.lock`
+/// and `.lifecycle.pending.lock` are simultaneously contended (or ledgers are
+/// temporarily unreadable). Writes one bounded `.lifecycle.ovf.<id>.evt` file
+/// atomically (never `.json`, no extra directory, no third lock, capped at
+/// `MAX_LIFECYCLE_RECORDS` overflow files without pre-evicting existing files).
+fn write_overflow_event_with<F>(directory: &Path, record: &LifecycleRecord, replace: F) -> bool
+where
+    F: FnOnce(&Path, &Path) -> std::io::Result<()>,
+{
+    if !is_safe_event_id(&record.instance_id) || !is_safe_directory(directory) {
+        return false;
+    }
+    let name = overflow_event_name(&record.instance_id);
+    let target = directory.join(&name);
+    if validate_replace_target(&target).is_err() {
+        return false;
+    }
+    if !target.exists() && count_overflow_files(directory) >= MAX_LIFECYCLE_RECORDS {
+        return false;
+    }
+    write_jsonl_atomic(
+        directory,
+        &name,
+        ".lifecycle.ovf",
+        std::slice::from_ref(record),
+        replace,
+    )
+}
+
 /// Synchronized pending-ledger write (acquires Level 2 `.lifecycle.pending.lock`
-/// only, never Level 1 `.lifecycle.lock`). Merges with any existing pending
-/// records in memory, enforces the 64-record cap globally by timestamp, and
-/// atomically replaces `.lifecycle.pending.log` so failed publication never
-/// evicts previously committed pending history.
+/// only, never Level 1 `.lifecycle.lock`). Strictly reads `.lifecycle.pending.log`
+/// so an unreadable or corrupt pending ledger is NEVER overwritten; merges in
+/// memory, enforces the 64-record cap globally by timestamp, and atomically
+/// replaces `.lifecycle.pending.log`.
 fn write_pending_event_with<F>(
     directory: &Path,
     record: &LifecycleRecord,
@@ -558,8 +702,12 @@ where
     let Some(_pending_lock) = acquire_pending_lock(directory, wait_budget) else {
         return false;
     };
-    let mut existing = read_pending_log_records(directory);
+    let Ok(mut existing) = read_pending_log_records_strict(directory) else {
+        return false;
+    };
+    let overflow = collect_overflow_events(directory);
     let legacy = collect_legacy_pending_events(directory);
+    existing.extend(overflow.iter().map(|(_, _, r)| r.clone()));
     existing.extend(legacy.iter().map(|(_, _, r)| r.clone()));
     let merged = merge_lifecycle_records(existing, vec![record.clone()]);
     if !write_jsonl_atomic(
@@ -571,6 +719,9 @@ where
     ) {
         return false;
     }
+    for (path, bytes, _) in overflow {
+        remove_own(&path, &bytes);
+    }
     for (path, bytes, _) in legacy {
         remove_own(&path, &bytes);
     }
@@ -579,7 +730,8 @@ where
 
 /// Caller must already hold Level 1 (`.lifecycle.lock`).
 /// Acquires Level 2 (`.lifecycle.pending.lock`) only if pending records exist,
-/// strictly maintaining L1 -> L2 ordering.
+/// strictly maintaining L1 -> L2 ordering. Propagates read failures on both
+/// primary and pending ledgers so existing history is never overwritten or cleared.
 fn write_lifecycle_records_locked<F>(
     directory: &Path,
     new_records: &[LifecycleRecord],
@@ -588,23 +740,39 @@ fn write_lifecycle_records_locked<F>(
 where
     F: FnOnce(&Path, &Path) -> std::io::Result<()>,
 {
+    let Ok(existing) = read_lifecycle_records_strict(directory) else {
+        return false;
+    };
     let pending_lock = if has_pending_records(directory) {
         acquire_pending_lock(directory, PENDING_DRAIN_LOCK_WAIT)
     } else {
         None
     };
-    let (pending_records, legacy_files) = if pending_lock.is_some() {
-        let mut recs = read_pending_log_records(directory);
-        let legacy = collect_legacy_pending_events(directory);
-        recs.extend(legacy.iter().map(|(_, _, r)| r.clone()));
-        (recs, legacy)
-    } else {
-        (Vec::new(), Vec::new())
-    };
+    let mut pending_records = Vec::new();
+    let mut overflow_files = Vec::new();
+    let mut legacy_files = Vec::new();
+    let mut clear_pending_log = false;
+    if pending_lock.is_some() {
+        match read_pending_log_records_strict(directory) {
+            Ok(recs) => {
+                pending_records.extend(recs);
+                clear_pending_log = true;
+            }
+            Err(_) => {
+                // Pending ledger exists but could not be read; never clear or overwrite it.
+                if new_records.is_empty() {
+                    return false;
+                }
+            }
+        }
+        overflow_files = collect_overflow_events(directory);
+        legacy_files = collect_legacy_pending_events(directory);
+        pending_records.extend(overflow_files.iter().map(|(_, _, r)| r.clone()));
+        pending_records.extend(legacy_files.iter().map(|(_, _, r)| r.clone()));
+    }
     if new_records.is_empty() && pending_records.is_empty() {
         return true;
     }
-    let existing = read_lifecycle_records(directory);
     let mut incoming = pending_records;
     incoming.extend(new_records.iter().cloned());
     let merged = merge_lifecycle_records(existing, incoming);
@@ -617,8 +785,13 @@ where
     ) {
         return false;
     }
-    if pending_lock.is_some() {
+    if clear_pending_log {
         clear_pending_log_locked(directory);
+    }
+    if pending_lock.is_some() {
+        for (path, bytes, _) in overflow_files {
+            remove_own(&path, &bytes);
+        }
         for (path, bytes, _) in legacy_files {
             remove_own(&path, &bytes);
         }
@@ -626,8 +799,9 @@ where
     true
 }
 
-/// Opportunistically fold any pending `.lifecycle.pending.log` (or legacy
-/// `.lifecycle.pending/*.evt`) records into `.lifecycle.log` without blocking.
+/// Opportunistically fold any pending `.lifecycle.pending.log`, overflow
+/// `.lifecycle.ovf.*.evt`, or legacy `.lifecycle.pending/*.evt` records into
+/// `.lifecycle.log` without blocking when contended.
 pub(super) fn flush_pending_lifecycle(directory: &Path, wait_budget: Duration) -> bool {
     if !has_pending_records(directory) {
         return true;
@@ -655,24 +829,30 @@ pub(super) fn record_lifecycle_batch(
 }
 
 /// Record a single lifecycle transition for explicit shutdown/closure diagnostics.
-/// Uses a short bounded lock wait (`GUI_CLOSE_LOCK_WAIT` for GUI shutdown/replacement,
-/// `EXPLICIT_CLOSE_LOCK_WAIT` for headless closure) so neither GUI nor `close_project`
-/// stalls; under contention or transient failure, persists atomically into the
-/// synchronized, 64-record-bounded `.lifecycle.pending.log` spool so evidence
-/// survives process exit and is folded into `.lifecycle.log` once the lock is free.
+/// Enforces a single total bounded lock-wait budget (`25 ms` GUI / `100 ms` headless)
+/// split across L1 (`.lifecycle.lock`) and L2 (`.lifecycle.pending.lock`) so dual
+/// lock contention never causes cumulative sequential timeouts. If both locks are
+/// contended (or ledgers are temporarily unreadable), persists atomically to a
+/// lock-free, 64-file-bounded `.lifecycle.ovf.<id>.evt` overflow record that
+/// survives immediate process exit and drains into `.lifecycle.log` on recovery.
 pub(super) fn record_lifecycle(directory: &Path, record: LifecycleRecord) {
     if !is_safe_directory(directory) {
         return;
     }
-    let (primary_wait, pending_wait) = if record.instance_mode == "gui" {
-        (GUI_CLOSE_LOCK_WAIT, PENDING_LOCK_WAIT_GUI)
+    let (total_budget, primary_slice) = if record.instance_mode == "gui" {
+        (GUI_CLOSE_LOCK_WAIT, GUI_CLOSE_PRIMARY_WAIT)
     } else {
-        (EXPLICIT_CLOSE_LOCK_WAIT, PENDING_LOCK_WAIT_HEADLESS)
+        (EXPLICIT_CLOSE_LOCK_WAIT, EXPLICIT_CLOSE_PRIMARY_WAIT)
     };
-    if record_lifecycle_batch(directory, std::slice::from_ref(&record), primary_wait) {
+    let deadline = Instant::now() + total_budget;
+    if record_lifecycle_batch(directory, std::slice::from_ref(&record), primary_slice) {
         return;
     }
-    let _ = write_pending_event_with(directory, &record, pending_wait, replace_file_atomically);
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if write_pending_event_with(directory, &record, remaining, replace_file_atomically) {
+        return;
+    }
+    let _ = write_overflow_event_with(directory, &record, replace_file_atomically);
 }
 
 pub(super) fn is_owner_absent(owner_pid: Option<u32>) -> bool {
@@ -738,36 +918,81 @@ pub(super) fn commit_pruned_batch(
     commit_pruned_batch_with(directory, candidates, wait_budget, replace_file_atomically)
 }
 
-pub(super) fn lookup_lifecycle(directory: &Path, instance_id: &str) -> Option<LifecycleRecord> {
-    let mut best: Option<LifecycleRecord> = read_lifecycle_records(directory)
-        .into_iter()
-        .rev()
-        .find(|entry| entry.instance_id == instance_id);
+/// Single lock-free lookup pass reading strictly in reverse migration order:
+///   1. overflow (`.lifecycle.ovf.<id>.evt`) + legacy (`.lifecycle.pending/<id>.evt`)
+///   2. pending ledger (`.lifecycle.pending.log`)
+///   3. primary committed ledger (`.lifecycle.log`)
+///
+/// Because drainers always commit destination BEFORE clearing source
+/// (`primary` before clearing `pending`/`ovf`; `pending` before clearing `ovf`),
+/// reading source-before-destination eliminates the visibility gap during
+/// concurrent migration without blocking readers.
+fn lookup_lifecycle_pass(
+    directory: &Path,
+    instance_id: &str,
+) -> (Option<LifecycleRecord>, bool, bool) {
+    let mut best: Option<LifecycleRecord> = None;
     let mut saw_pending = false;
-    for entry in read_pending_log_records(directory) {
-        saw_pending = true;
-        if entry.instance_id == instance_id
-            && best
-                .as_ref()
-                .is_none_or(|cur| entry.timestamp_unix_ms >= cur.timestamp_unix_ms)
-        {
+    let mut had_error = false;
+    let mut consider = |entry: LifecycleRecord, prefer_on_tie: bool| {
+        if entry.instance_id != instance_id {
+            return;
+        }
+        let take = match &best {
+            None => true,
+            Some(cur) => {
+                entry.timestamp_unix_ms > cur.timestamp_unix_ms
+                    || (prefer_on_tie && entry.timestamp_unix_ms == cur.timestamp_unix_ms)
+            }
+        };
+        if take {
             best = Some(entry);
         }
-    }
+    };
+
     if is_safe_event_id(instance_id) {
+        let ovf_path = directory.join(overflow_event_name(instance_id));
+        if let Some((_, entry)) = read_legacy_pending_event_file(&ovf_path) {
+            saw_pending = true;
+            consider(entry, true);
+        }
         let pending_dir = directory.join(LIFECYCLE_PENDING_DIR);
         if is_safe_owned_directory(&pending_dir)
             && let Some((_, entry)) =
                 read_legacy_pending_event_file(&pending_dir.join(format!("{instance_id}.evt")))
         {
             saw_pending = true;
-            if best
-                .as_ref()
-                .is_none_or(|cur| entry.timestamp_unix_ms >= cur.timestamp_unix_ms)
-            {
-                best = Some(entry);
-            }
+            consider(entry, true);
         }
+    }
+
+    let (pending_records, pending_err) =
+        read_lifecycle_file_lossy(&directory.join(LIFECYCLE_PENDING_LOG_NAME));
+    had_error |= pending_err;
+    if !pending_records.is_empty() {
+        saw_pending = true;
+        for entry in pending_records {
+            consider(entry, false);
+        }
+    }
+
+    let (committed_records, primary_err) =
+        read_lifecycle_file_lossy(&directory.join(LIFECYCLE_LOG_NAME));
+    had_error |= primary_err;
+    for entry in committed_records.into_iter().rev() {
+        consider(entry, false);
+    }
+
+    (best, saw_pending, had_error)
+}
+
+pub(super) fn lookup_lifecycle(directory: &Path, instance_id: &str) -> Option<LifecycleRecord> {
+    let (mut best, mut saw_pending, had_error) = lookup_lifecycle_pass(directory, instance_id);
+    // Bounded single consistency retry if a transient read error occurred while missing.
+    if best.is_none() && had_error {
+        let (retry_best, retry_pending, _) = lookup_lifecycle_pass(directory, instance_id);
+        best = retry_best;
+        saw_pending |= retry_pending;
     }
     // Best-effort non-blocking drain once `.lifecycle.lock` is released.
     if saw_pending || has_pending_records(directory) {
@@ -1176,7 +1401,7 @@ mod tests {
             assert!(write_pending_event_with(
                 directory.path(),
                 &rec,
-                PENDING_LOCK_WAIT_GUI,
+                GUI_CLOSE_LOCK_WAIT,
                 replace_file_atomically,
             ));
             assert!(
@@ -1251,7 +1476,7 @@ mod tests {
                 assert!(!write_pending_event_with(
                     sym_dir.path(),
                     &rec,
-                    PENDING_LOCK_WAIT_HEADLESS,
+                    EXPLICIT_CLOSE_LOCK_WAIT,
                     replace_file_atomically,
                 ));
                 assert_eq!(fs::read(&outside).unwrap(), b"untouched");
@@ -1274,7 +1499,7 @@ mod tests {
             assert!(write_pending_event_with(
                 directory.path(),
                 &rec,
-                PENDING_LOCK_WAIT_HEADLESS,
+                EXPLICIT_CLOSE_LOCK_WAIT,
                 replace_file_atomically,
             ));
         }
@@ -1295,7 +1520,7 @@ mod tests {
         let ok = write_pending_event_with(
             directory.path(),
             &rec65,
-            PENDING_LOCK_WAIT_HEADLESS,
+            EXPLICIT_CLOSE_LOCK_WAIT,
             |_tmp, _dst| {
                 Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
@@ -1352,7 +1577,7 @@ mod tests {
         assert!(write_pending_event_with(
             directory.path(),
             &delayed,
-            PENDING_LOCK_WAIT_HEADLESS,
+            EXPLICIT_CLOSE_LOCK_WAIT,
             replace_file_atomically,
         ));
         assert!(flush_pending_lifecycle(
@@ -1390,7 +1615,7 @@ mod tests {
         assert!(write_pending_event_with(
             directory.path(),
             &older_dup,
-            PENDING_LOCK_WAIT_HEADLESS,
+            EXPLICIT_CLOSE_LOCK_WAIT,
             replace_file_atomically,
         ));
         assert!(flush_pending_lifecycle(
@@ -1412,7 +1637,7 @@ mod tests {
         assert!(write_pending_event_with(
             directory.path(),
             &newer_dup,
-            PENDING_LOCK_WAIT_HEADLESS,
+            EXPLICIT_CLOSE_LOCK_WAIT,
             replace_file_atomically,
         ));
         assert!(flush_pending_lifecycle(
@@ -1479,7 +1704,7 @@ mod tests {
                         let _ = write_pending_event_with(
                             &d,
                             &rec,
-                            PENDING_LOCK_WAIT_HEADLESS,
+                            EXPLICIT_CLOSE_LOCK_WAIT,
                             replace_file_atomically,
                         );
                         let count = read_pending_log_records(&d).len();
@@ -1530,5 +1755,310 @@ mod tests {
         ));
         assert!(!has_pending_records(directory.path()));
         assert_eq!(read_lifecycle_records(directory.path()), committed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_primary_and_pending_ledgers_preserve_all_64_records() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Part A: Unreadable primary `.lifecycle.log` (chmod 0200) must NEVER be overwritten.
+        let primary_dir = TestDir::new();
+        let initial: Vec<LifecycleRecord> = (1..=64u64)
+            .map(|ts| LifecycleRecord {
+                instance_id: format!("{ts:064x}"),
+                availability: "closed_project".into(),
+                reason: "project_closed".into(),
+                instance_mode: "headless".into(),
+                owner_pid: Some(std::process::id()),
+                timestamp_unix_ms: ts,
+            })
+            .collect();
+        assert!(record_lifecycle_batch(
+            primary_dir.path(),
+            &initial,
+            EXPLICIT_CLOSE_LOCK_WAIT,
+        ));
+        let primary_path = primary_dir.path().join(LIFECYCLE_LOG_NAME);
+        let primary_before = fs::read(&primary_path).unwrap();
+
+        fs::set_permissions(&primary_path, fs::Permissions::from_mode(0o200)).unwrap();
+        let rec65 = LifecycleRecord {
+            instance_id: format!("{:064x}", 65u64),
+            availability: "closed_project".into(),
+            reason: "project_closed".into(),
+            instance_mode: "headless".into(),
+            owner_pid: Some(std::process::id()),
+            timestamp_unix_ms: 65,
+        };
+        assert!(!record_lifecycle_batch(
+            primary_dir.path(),
+            std::slice::from_ref(&rec65),
+            EXPLICIT_CLOSE_LOCK_WAIT,
+        ));
+        // `record_lifecycle` must leave unreadable primary untouched and spill #65 to pending.
+        record_lifecycle(primary_dir.path(), rec65.clone());
+        assert_eq!(
+            lookup_lifecycle(primary_dir.path(), &rec65.instance_id),
+            Some(rec65.clone())
+        );
+
+        // Restore permissions: all 64 original primary records must survive byte-for-byte!
+        fs::set_permissions(&primary_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(fs::read(&primary_path).unwrap(), primary_before);
+        assert_eq!(read_lifecycle_records(primary_dir.path()).len(), 64);
+
+        // Once readable again, draining pending merges #65 cleanly with 2..=64 -> 2..=65.
+        assert!(flush_pending_lifecycle(
+            primary_dir.path(),
+            EXPLICIT_CLOSE_LOCK_WAIT,
+        ));
+        let merged = read_lifecycle_records(primary_dir.path());
+        assert_eq!(merged.len(), 64);
+        assert_eq!(merged.first().unwrap().timestamp_unix_ms, 2);
+        assert_eq!(merged.last().unwrap().timestamp_unix_ms, 65);
+
+        // Part B: Unreadable pending `.lifecycle.pending.log` (chmod 0200) must NEVER be overwritten or cleared.
+        let pending_dir = TestDir::new();
+        for rec in &initial {
+            assert!(write_pending_event_with(
+                pending_dir.path(),
+                rec,
+                EXPLICIT_CLOSE_LOCK_WAIT,
+                replace_file_atomically,
+            ));
+        }
+        let pending_path = pending_dir.path().join(LIFECYCLE_PENDING_LOG_NAME);
+        let pending_before = fs::read(&pending_path).unwrap();
+
+        fs::set_permissions(&pending_path, fs::Permissions::from_mode(0o200)).unwrap();
+        assert!(!write_pending_event_with(
+            pending_dir.path(),
+            &rec65,
+            EXPLICIT_CLOSE_LOCK_WAIT,
+            replace_file_atomically,
+        ));
+        assert!(!flush_pending_lifecycle(
+            pending_dir.path(),
+            EXPLICIT_CLOSE_LOCK_WAIT,
+        ));
+        fs::set_permissions(&pending_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(fs::read(&pending_path).unwrap(), pending_before);
+        assert_eq!(read_pending_log_records(pending_dir.path()).len(), 64);
+
+        // Part C: Malformed/corrupt existing ledger must not be silently overwritten on mutation.
+        let corrupt_dir = TestDir::new();
+        let corrupt_path = corrupt_dir.path().join(LIFECYCLE_LOG_NAME);
+        let corrupt_bytes = b"{corrupt-not-json\n";
+        fs::write(&corrupt_path, corrupt_bytes).unwrap();
+        assert!(!record_lifecycle_batch(
+            corrupt_dir.path(),
+            std::slice::from_ref(&rec65),
+            EXPLICIT_CLOSE_LOCK_WAIT,
+        ));
+        assert_eq!(fs::read(&corrupt_path).unwrap(), corrupt_bytes);
+    }
+
+    #[test]
+    fn dual_lock_contention_preserves_closure_within_shutdown_budget() {
+        let directory = TestDir::new();
+        let lock_primary =
+            acquire_lifecycle_lock(directory.path(), EXPLICIT_CLOSE_LOCK_WAIT).unwrap();
+        let lock_pending =
+            acquire_pending_lock(directory.path(), EXPLICIT_CLOSE_LOCK_WAIT).unwrap();
+
+        let gui_rec = LifecycleRecord {
+            instance_id: "a".repeat(64),
+            availability: "closed_project".into(),
+            reason: "gui_shutdown".into(),
+            instance_mode: "gui".into(),
+            owner_pid: Some(std::process::id()),
+            timestamp_unix_ms: 5000,
+        };
+        let t_gui = Instant::now();
+        record_lifecycle(directory.path(), gui_rec.clone());
+        let gui_ms = t_gui.elapsed().as_millis();
+        assert!(
+            gui_ms < 120,
+            "GUI shutdown under dual lock contention took {gui_ms}ms (expected ~25ms budget)"
+        );
+
+        let headless_rec = LifecycleRecord {
+            instance_id: "b".repeat(64),
+            availability: "closed_project".into(),
+            reason: "project_closed".into(),
+            instance_mode: "headless".into(),
+            owner_pid: Some(std::process::id()),
+            timestamp_unix_ms: 5001,
+        };
+        let t_headless = Instant::now();
+        record_lifecycle(directory.path(), headless_rec.clone());
+        let headless_ms = t_headless.elapsed().as_millis();
+        assert!(
+            headless_ms < 250,
+            "headless closure under dual lock contention took {headless_ms}ms (expected ~100ms budget)"
+        );
+        eprintln!(
+            "Review 5 dual-lock record_lifecycle latency: gui={gui_ms}ms, headless={headless_ms}ms"
+        );
+
+        // Overflow files are `.evt` (never `.json`) and immediately visible to lookup while locked.
+        assert!(
+            directory
+                .path()
+                .join(overflow_event_name(&gui_rec.instance_id))
+                .is_file()
+        );
+        assert!(
+            directory
+                .path()
+                .join(overflow_event_name(&headless_rec.instance_id))
+                .is_file()
+        );
+        assert_eq!(
+            lookup_lifecycle(directory.path(), &gui_rec.instance_id),
+            Some(gui_rec.clone())
+        );
+        assert_eq!(
+            lookup_lifecycle(directory.path(), &headless_rec.instance_id),
+            Some(headless_rec.clone())
+        );
+
+        // Release both locks -> flush drains overflow into `.lifecycle.log` cleanly.
+        drop(lock_pending);
+        drop(lock_primary);
+        assert!(flush_pending_lifecycle(
+            directory.path(),
+            EXPLICIT_CLOSE_LOCK_WAIT,
+        ));
+        assert!(!has_pending_records(directory.path()));
+        assert_eq!(
+            lookup_lifecycle(directory.path(), &gui_rec.instance_id),
+            Some(gui_rec)
+        );
+        assert_eq!(
+            lookup_lifecycle(directory.path(), &headless_rec.instance_id),
+            Some(headless_rec)
+        );
+    }
+
+    #[test]
+    fn concurrent_lookup_during_pending_migration_never_misses_retained_record() {
+        let directory = TestDir::new();
+        let initial: Vec<LifecycleRecord> = (1..=64u64)
+            .map(|ts| LifecycleRecord {
+                instance_id: format!("{ts:064x}"),
+                availability: "closed_project".into(),
+                reason: "project_closed".into(),
+                instance_mode: "headless".into(),
+                owner_pid: Some(std::process::id()),
+                timestamp_unix_ms: ts,
+            })
+            .collect();
+        assert!(record_lifecycle_batch(
+            directory.path(),
+            &initial,
+            EXPLICIT_CLOSE_LOCK_WAIT,
+        ));
+
+        let mut total_lookups = 0usize;
+        let mut misses = 0usize;
+        let rounds = 150u64;
+
+        for round in 0..rounds {
+            let target_ts = 100 + round;
+            let target_id = format!("m{round:063x}");
+            let target_rec = LifecycleRecord {
+                instance_id: target_id.clone(),
+                availability: "closed_project".into(),
+                reason: "project_closed".into(),
+                instance_mode: "headless".into(),
+                owner_pid: Some(std::process::id()),
+                timestamp_unix_ms: target_ts,
+            };
+            // Alternate between pending log migration and overflow migration.
+            if round.is_multiple_of(2) {
+                assert!(write_pending_event_with(
+                    directory.path(),
+                    &target_rec,
+                    EXPLICIT_CLOSE_LOCK_WAIT,
+                    replace_file_atomically,
+                ));
+            } else {
+                assert!(write_overflow_event_with(
+                    directory.path(),
+                    &target_rec,
+                    replace_file_atomically,
+                ));
+            }
+
+            let dir = directory.path().to_path_buf();
+            let id = target_id.clone();
+            let start_barrier = std::sync::Arc::new(std::sync::Barrier::new(5));
+            let mid_barrier = std::sync::Arc::new(std::sync::Barrier::new(5));
+            let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let round_misses = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let round_lookups = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+            std::thread::scope(|scope| {
+                // 4 simultaneous lookup threads synchronized before and across atomic replacement.
+                for _ in 0..4 {
+                    let sb = start_barrier.clone();
+                    let mb = mid_barrier.clone();
+                    let d = dir.clone();
+                    let tid = id.clone();
+                    let done_flag = done.clone();
+                    let m = round_misses.clone();
+                    let l = round_lookups.clone();
+                    scope.spawn(move || {
+                        sb.wait();
+                        if lookup_lifecycle(&d, &tid).is_none() {
+                            m.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        l.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        mb.wait();
+                        while !done_flag.load(std::sync::atomic::Ordering::Acquire) {
+                            if lookup_lifecycle(&d, &tid).is_none() {
+                                m.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            l.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        if lookup_lifecycle(&d, &tid).is_none() {
+                            m.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        l.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    });
+                }
+
+                // Drainer thread using controlled replacement hook to maximize overlap with readers.
+                let sb = start_barrier.clone();
+                let mb = mid_barrier.clone();
+                let d = dir.clone();
+                let done_flag = done.clone();
+                scope.spawn(move || {
+                    let _lock = acquire_lifecycle_lock(&d, EXPLICIT_CLOSE_LOCK_WAIT).unwrap();
+                    let ok = write_lifecycle_records_locked(&d, &[], |tmp, dst| {
+                        sb.wait();
+                        let res = replace_file_atomically(tmp, dst);
+                        mb.wait();
+                        res
+                    });
+                    assert!(ok, "controlled migration failed on round {round}");
+                    done_flag.store(true, std::sync::atomic::Ordering::Release);
+                });
+            });
+
+            total_lookups += round_lookups.load(std::sync::atomic::Ordering::Relaxed);
+            misses += round_misses.load(std::sync::atomic::Ordering::Relaxed);
+        }
+
+        eprintln!(
+            "Review 5 concurrent migration lookup check: total_lookups={total_lookups}, misses={misses}"
+        );
+        assert!(total_lookups >= 600);
+        assert_eq!(
+            misses, 0,
+            "concurrent lookup missed {misses}/{total_lookups} retained records during migration"
+        );
     }
 }
