@@ -751,14 +751,19 @@ impl App {
         self.pending_dialog = Some(self.next_dialog_id);
         Some(self.next_dialog_id)
     }
+    fn new_instance_command(exe: &std::path::Path) -> std::process::Command {
+        let mut command = std::process::Command::new(exe);
+        command
+            .env_remove("RDX_MCP_INSTANCE")
+            .env_remove("RDX_MCP_AUTO_START")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        command
+    }
+
     fn open_new_instance(&mut self) {
-        match std::env::current_exe().and_then(|exe| {
-            std::process::Command::new(exe)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-        }) {
+        match std::env::current_exe().and_then(|exe| Self::new_instance_command(&exe).spawn()) {
             Ok(mut child) => {
                 // Reap the independent process when it exits without blocking the UI.
                 std::thread::spawn(move || {
@@ -1054,6 +1059,10 @@ impl App {
     }
 
     fn stop(&mut self) {
+        self.stop_with_reason(rdx::mcp::StopReason::ProjectReplaced);
+    }
+
+    fn stop_with_reason(&mut self, mcp_reason: rdx::mcp::StopReason) {
         if let Some(indexer) = self.background_indexer.take() {
             indexer.stop();
         }
@@ -1067,7 +1076,7 @@ impl App {
         self.plugin_page = 0;
         self.plugin_results = Default::default();
         if let Some(server) = self.mcp_server.take() {
-            server.set_stop_reason(rdx::mcp::StopReason::ProjectReplaced);
+            server.set_stop_reason(mcp_reason);
         }
         self.source_policies.clear();
         if let Some(cancel) = self.source_cancel.take() {
@@ -6234,7 +6243,7 @@ impl eframe::App for App {
 }
 impl Drop for App {
     fn drop(&mut self) {
-        self.stop();
+        self.stop_with_reason(rdx::mcp::StopReason::NormalShutdown);
     }
 }
 
@@ -10178,5 +10187,21 @@ mod settings_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn new_instance_command_strips_inherited_mcp_launch_env_vars() {
+        let cmd = App::new_instance_command(std::path::Path::new("/usr/bin/env"));
+        let envs: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("RDX_MCP_INSTANCE")),
+            Some(&None),
+            "RDX_MCP_INSTANCE must be removed for independent GUI child launches"
+        );
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("RDX_MCP_AUTO_START")),
+            Some(&None),
+            "RDX_MCP_AUTO_START must be removed for independent GUI child launches"
+        );
     }
 }

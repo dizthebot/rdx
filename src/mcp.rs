@@ -126,6 +126,7 @@ impl InstanceMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StopReason {
     ClosedProject,
+    NormalShutdown,
     ProjectReplaced,
     DisconnectedGateway,
 }
@@ -783,6 +784,14 @@ impl Drop for Server {
             let (availability, cause) = match reason {
                 StopReason::DisconnectedGateway => ("disconnected_gateway", "gateway_disconnected"),
                 StopReason::ProjectReplaced => ("closed_project", "project_replaced"),
+                StopReason::NormalShutdown => (
+                    "closed_project",
+                    if self.instance_mode == InstanceMode::Headless {
+                        "headless_shutdown"
+                    } else {
+                        "gui_shutdown"
+                    },
+                ),
                 StopReason::ClosedProject => (
                     "closed_project",
                     if self.instance_mode == InstanceMode::Headless {
@@ -6737,6 +6746,164 @@ mod tests {
         assert_eq!(err["code"], "CANCELLED");
         assert_eq!(err["analysis_coverage"]["status"], "cancelled");
         assert_eq!(err["analysis_coverage"]["complete_negative_valid"], false);
+    }
+
+    #[test]
+    fn batch_call_graph_paginated_search_and_running_plugin_never_report_false_complete_negatives()
+    {
+        let dir = TestDir::new();
+        let (_server, record, base) = start(&dir, "navigation.apk");
+
+        // P1.1: Batch call graph with unresolved root & paginated child in both compact and call_sites
+        for projection in ["call_sites", "compact"] {
+            let mut unresolved_batch = base.clone();
+            unresolved_batch["method_ids"] = json!(["external.Missing.run()V"]);
+            unresolved_batch["direction"] = json!("callers");
+            unresolved_batch["projection"] = json!(projection);
+            let res = remote(&record, "get_call_graph_batch", &unresolved_batch).unwrap();
+            assert_eq!(res["data"]["complete"], true);
+            assert_eq!(
+                res["data"]["analysis_coverage"]["status"], "unsupported",
+                "projection={projection}: {}",
+                res["data"]["analysis_coverage"]
+            );
+            assert_eq!(
+                res["data"]["analysis_coverage"]["complete_negative_valid"],
+                false
+            );
+        }
+
+        // Batch where a child has additional result pages (`limit=1` on sample.Caller.compute()I)
+        for projection in ["call_sites", "compact"] {
+            let mut paged_batch = base.clone();
+            paged_batch["method_ids"] = json!(["sample.Caller.compute()I"]);
+            paged_batch["direction"] = json!("callees");
+            paged_batch["projection"] = json!(projection);
+            paged_batch["limit"] = json!(1);
+            let res = remote(&record, "get_call_graph_batch", &paged_batch).unwrap();
+            let child_data = &res["data"]["results"][0]["data"];
+            assert!(
+                child_data["next_offset"].is_u64() || child_data["has_more"] == true,
+                "expected sample.Caller.compute()I to have >1 callees in {projection}: {child_data}"
+            );
+            assert_eq!(res["data"]["analysis_coverage"]["status"], "partial");
+            assert_eq!(res["data"]["analysis_coverage"]["complete"], false);
+            assert_eq!(
+                res["data"]["analysis_coverage"]["complete_negative_valid"],
+                false
+            );
+        }
+
+        // P1.2: navigation.apk exact reproduction — search_code(query="compute", mode="source")
+        let mut s0 = base.clone();
+        s0["query"] = json!("compute");
+        s0["mode"] = json!("source");
+        s0["offset"] = json!(0);
+        let res0 = remote(&record, "search_code", &s0).unwrap();
+        assert!(
+            !res0["data"]["items"].as_array().unwrap().is_empty(),
+            "expected at least one match for compute at offset=0"
+        );
+        assert_eq!(res0["data"]["started_from_beginning"], true);
+        assert_eq!(res0["data"]["analysis_coverage"]["status"], "complete");
+
+        // Starting at offset=1 skips class 0 -> 0 matches MUST NOT certify complete_negative_valid!
+        let mut s1 = base.clone();
+        s1["query"] = json!("compute");
+        s1["mode"] = json!("source");
+        s1["offset"] = json!(1);
+        let res1 = remote(&record, "search_code", &s1).unwrap();
+        assert_eq!(res1["data"]["started_from_beginning"], false);
+        assert_eq!(res1["data"]["analysis_coverage"]["status"], "partial");
+        assert_eq!(res1["data"]["analysis_coverage"]["complete"], false);
+        assert_eq!(
+            res1["data"]["analysis_coverage"]["complete_negative_valid"],
+            false
+        );
+        assert_eq!(res1["data"]["analysis_coverage"]["page_complete"], true);
+
+        // Continuation page with limit=1: page 1 hits limit, final continuation page (even if empty)
+        // must NOT certify complete_negative_valid=true!
+        let mut sp = base.clone();
+        sp["query"] = json!("compute");
+        sp["mode"] = json!("source");
+        sp["limit"] = json!(1);
+        let page1 = remote(&record, "search_code", &sp).unwrap();
+        if let Some(cursor) = page1["data"]["next_cursor"].as_str() {
+            assert_eq!(
+                page1["data"]["analysis_coverage"]["complete_negative_valid"],
+                false
+            );
+            let mut sp2 = base.clone();
+            sp2["query"] = json!("compute");
+            sp2["mode"] = json!("source");
+            sp2["limit"] = json!(100);
+            sp2["resume_cursor"] = json!(cursor);
+            let page2 = remote(&record, "search_code", &sp2).unwrap();
+            assert_eq!(page2["data"]["started_from_beginning"], false);
+            assert_eq!(page2["data"]["analysis_coverage"]["complete"], false);
+            assert_eq!(
+                page2["data"]["analysis_coverage"]["complete_negative_valid"],
+                false
+            );
+        }
+
+        // P1.3: run_plugin_analysis returns status="running" -> must NOT certify complete_negative_valid!
+        let plugins = remote(&record, "list_analysis_plugins", &base).unwrap();
+        if let Some(plugin_id) = plugins["data"]["plugins"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|p| p["id"].as_str())
+        {
+            let mut run_args = base.clone();
+            run_args["plugin_id"] = json!(plugin_id);
+            let started = remote(&record, "run_plugin_analysis", &run_args).unwrap();
+            assert_eq!(started["data"]["status"], "running");
+            assert_eq!(started["data"]["analysis_coverage"]["status"], "partial");
+            assert_eq!(started["data"]["analysis_coverage"]["complete"], false);
+            assert_eq!(
+                started["data"]["analysis_coverage"]["complete_negative_valid"],
+                false
+            );
+            let mut cancel_args = base.clone();
+            cancel_args["analysis_id"] = started["data"]["analysis_id"].clone();
+            let _ = remote(&record, "cancel_plugin_analysis", &cancel_args);
+        }
+    }
+
+    #[test]
+    fn normal_shutdown_reason_is_distinct_from_project_replacement_and_explicit_stop() {
+        let dir = TestDir::new();
+        let snap = ProjectSnapshot::open(&fixture("hello.apk")).unwrap();
+        let gui_shutdown =
+            Server::start_shared_in(snap.clone(), dir.0.clone(), random_id().unwrap()).unwrap();
+        let id_shutdown = gui_shutdown.instance_id.clone();
+        gui_shutdown.set_stop_reason(StopReason::NormalShutdown);
+        drop(gui_shutdown);
+
+        let gui_replaced =
+            Server::start_shared_in(snap.clone(), dir.0.clone(), random_id().unwrap()).unwrap();
+        let id_replaced = gui_replaced.instance_id.clone();
+        gui_replaced.set_stop_reason(StopReason::ProjectReplaced);
+        drop(gui_replaced);
+
+        let gui_stopped =
+            Server::start_shared_in(snap, dir.0.clone(), random_id().unwrap()).unwrap();
+        let id_stopped = gui_stopped.instance_id.clone();
+        gui_stopped.set_stop_reason(StopReason::ClosedProject);
+        drop(gui_stopped);
+
+        for (id, expected_reason) in [
+            (&id_shutdown, "gui_shutdown"),
+            (&id_replaced, "project_replaced"),
+            (&id_stopped, "gui_server_stopped"),
+        ] {
+            let err = lookup_registration_in(&dir.0, id).unwrap_err();
+            let resp = gateway::tool_response(Err(err));
+            let detail = &resp["result"]["structuredContent"]["error"];
+            assert_eq!(detail["code"], "CLOSED_PROJECT");
+            assert_eq!(detail["details"]["reason"], expected_reason);
+        }
     }
 }
 

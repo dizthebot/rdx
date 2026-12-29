@@ -695,5 +695,56 @@ mod tests {
 
         let failed = collect(serde_json::json!({"status": "failed", "error": "boom"}));
         assert!(failed.contains("absence is not established"), "{failed}");
+
+        let nested_failed = collect(serde_json::json!({
+            "status": "complete",
+            "offset": 0,
+            "result": {
+                "title": "Demo Plugin",
+                "items": [],
+                "coverage": { "status": "failed" }
+            }
+        }));
+        assert!(nested_failed.contains("[Failed]"), "{nested_failed}");
+        assert!(
+            nested_failed.contains("absence is not established"),
+            "{nested_failed}"
+        );
+
+        let nested_budget = collect(serde_json::json!({
+            "status": "complete",
+            "offset": 0,
+            "result": {
+                "title": "Demo Plugin",
+                "items": [],
+                "coverage": { "status": "budget_limited" }
+            }
+        }));
+        assert!(
+            nested_budget.contains("[Budget-limited]"),
+            "{nested_budget}"
+        );
+        assert!(
+            nested_budget.contains("absence is not established"),
+            "{nested_budget}"
+        );
+
+        let nested_incomplete = collect(serde_json::json!({
+            "status": "complete",
+            "offset": 0,
+            "result": {
+                "title": "Demo Plugin",
+                "items": [],
+                "coverage": { "complete": false }
+            }
+        }));
+        assert!(
+            nested_incomplete.contains("[Partial coverage]"),
+            "{nested_incomplete}"
+        );
+        assert!(
+            nested_incomplete.contains("absence is not established"),
+            "{nested_incomplete}"
+        );
     }
 }

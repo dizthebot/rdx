@@ -6,14 +6,69 @@
 //! never cause a live registration to be removed on that basis.
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions, TryLockError},
     io::{Read, Write},
     path::Path,
+    thread,
+    time::{Duration, Instant},
 };
 
 const LIFECYCLE_LOG_NAME: &str = ".lifecycle.log";
+const LIFECYCLE_LOCK_NAME: &str = ".lifecycle.lock";
 const MAX_LIFECYCLE_RECORDS: usize = 64;
 const MAX_LIFECYCLE_BYTES: u64 = 64 * 1024;
+const LIFECYCLE_LOCK_WAIT: Duration = Duration::from_secs(2);
+
+struct HeldLifecycleLock(File);
+
+impl Drop for HeldLifecycleLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn acquire_lifecycle_lock(directory: &Path) -> Option<HeldLifecycleLock> {
+    let lock_path = directory.join(LIFECYCLE_LOCK_NAME);
+    if fs::symlink_metadata(&lock_path).is_ok_and(|m| !m.file_type().is_file()) {
+        return None;
+    }
+    let mut options = OpenOptions::new();
+    options.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(&lock_path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.file_type().is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: `geteuid` is thread-safe and infallible.
+        if metadata.uid() != unsafe { libc::geteuid() } {
+            return None;
+        }
+    }
+    let deadline = Instant::now() + LIFECYCLE_LOCK_WAIT;
+    let mut backoff = Duration::from_millis(1);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Some(HeldLifecycleLock(file)),
+            Err(TryLockError::WouldBlock) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return None;
+                }
+                thread::sleep(backoff.min(deadline.saturating_duration_since(now)));
+                backoff = (backoff * 2).min(Duration::from_millis(5));
+            }
+            Err(TryLockError::Error(_)) => return None,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct LifecycleRecord {
@@ -111,11 +166,15 @@ fn read_lifecycle_records(directory: &Path) -> Vec<LifecycleRecord> {
 }
 
 /// Record a bounded, non-authoritative lifecycle transition for diagnostics.
-/// Stored in a hidden `.log` file so `.json` registration discovery is unaffected.
+/// Coordinated across processes via a stable sibling OS lock file and published
+/// atomically into a hidden `.log` file so `.json` registration discovery is unaffected.
 pub(super) fn record_lifecycle(directory: &Path, record: LifecycleRecord) {
     if !fs::symlink_metadata(directory).is_ok_and(|m| m.file_type().is_dir()) {
         return;
     }
+    let Some(_lock) = acquire_lifecycle_lock(directory) else {
+        return;
+    };
     let mut records = read_lifecycle_records(directory);
     records.retain(|entry| entry.instance_id != record.instance_id);
     records.push(record);
@@ -136,7 +195,7 @@ pub(super) fn record_lifecycle(directory: &Path, record: LifecycleRecord) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     let written = (|| -> std::io::Result<()> {
         let mut file = options.open(&tmp)?;
@@ -150,10 +209,24 @@ pub(super) fn record_lifecycle(directory: &Path, record: LifecycleRecord) {
     })();
     if written.is_ok() {
         let target = directory.join(LIFECYCLE_LOG_NAME);
-        if fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink())
-            || fs::rename(&tmp, &target).is_err()
-        {
+        if fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
             let _ = fs::remove_file(&tmp);
+            return;
+        }
+        if fs::rename(&tmp, &target).is_err() {
+            #[cfg(windows)]
+            {
+                if fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_file()) {
+                    let _ = fs::remove_file(&target);
+                }
+                if fs::rename(&tmp, &target).is_err() {
+                    let _ = fs::remove_file(&tmp);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = fs::remove_file(&tmp);
+            }
         }
     } else {
         let _ = fs::remove_file(&tmp);
@@ -302,5 +375,78 @@ mod tests {
         fs::write(&path, original).unwrap();
         assert!(prune_if_dead(&path, original, Some(pid)));
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn lifecycle_ledger_preserves_concurrent_thread_updates_and_respects_cap_and_symlinks() {
+        let directory = TestDir::new();
+        let dir_path = directory.path().to_path_buf();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
+        std::thread::scope(|scope| {
+            for i in 0..6 {
+                let b = barrier.clone();
+                let d = dir_path.clone();
+                scope.spawn(move || {
+                    b.wait();
+                    record_lifecycle(
+                        &d,
+                        LifecycleRecord {
+                            instance_id: format!("{i:064x}"),
+                            availability: "closed_project".into(),
+                            reason: "project_closed".into(),
+                            instance_mode: "headless".into(),
+                            owner_pid: Some(std::process::id()),
+                            timestamp_unix_ms: 1000 + i as u64,
+                        },
+                    );
+                });
+            }
+        });
+        for i in 0..6 {
+            let id = format!("{i:064x}");
+            assert!(
+                lookup_lifecycle(directory.path(), &id).is_some(),
+                "missing concurrent record {id}"
+            );
+        }
+
+        // Verify 64-record cap.
+        for i in 0..80 {
+            record_lifecycle(
+                directory.path(),
+                LifecycleRecord {
+                    instance_id: format!("cap-{i:060x}"),
+                    availability: "closed_project".into(),
+                    reason: "project_closed".into(),
+                    instance_mode: "headless".into(),
+                    owner_pid: Some(std::process::id()),
+                    timestamp_unix_ms: 2000 + i as u64,
+                },
+            );
+        }
+        assert_eq!(read_lifecycle_records(directory.path()).len(), 64);
+        assert!(lookup_lifecycle(directory.path(), &format!("cap-{:060x}", 79)).is_some());
+        assert!(lookup_lifecycle(directory.path(), &format!("cap-{:060x}", 0)).is_none());
+
+        // Symlink safeguard: never follow a symlinked lock or log file.
+        #[cfg(unix)]
+        {
+            let sym_dir = TestDir::new();
+            let outside = sym_dir.path().join("outside.txt");
+            fs::write(&outside, b"untouched").unwrap();
+            std::os::unix::fs::symlink(&outside, sym_dir.path().join(LIFECYCLE_LOCK_NAME)).unwrap();
+            record_lifecycle(
+                sym_dir.path(),
+                LifecycleRecord {
+                    instance_id: "a".repeat(64),
+                    availability: "closed_project".into(),
+                    reason: "project_closed".into(),
+                    instance_mode: "gui".into(),
+                    owner_pid: Some(std::process::id()),
+                    timestamp_unix_ms: 1,
+                },
+            );
+            assert_eq!(fs::read(&outside).unwrap(), b"untouched");
+        }
     }
 }
